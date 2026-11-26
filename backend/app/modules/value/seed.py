@@ -231,6 +231,7 @@ async def _seed_project(
     project_id: uuid.UUID,
     owner_id: uuid.UUID,
     ordinal: int,
+    account_id: uuid.UUID | None = None,
 ) -> dict[str, int]:
     """Seed one project's assisted-work history. Returns counts (zeros when skipped)."""
     empty = {"projects": 0, "activity_rows": 0, "credited_rows": 0}
@@ -255,6 +256,9 @@ async def _seed_project(
         return empty
 
     actors = await _project_actors(session, owner_id)
+    # Rows carry the project's ACCOUNT (audit F14), the key the request-path
+    # writer is stamped with; the owner id only for a project without one.
+    tenant_key = str(account_id) if account_id is not None else str(owner_id)
     rng = _rng_for(project_id)
     slot = ordinal % len(_VOLUMES)
     volume = _VOLUMES[slot] + (ordinal // len(_VOLUMES)) * _VOLUME_SPAN
@@ -269,7 +273,7 @@ async def _seed_project(
             module, action, _weight, reason = _pick(rng, _SCORED if credited else _UNSCORED_ACTIONS)
             rows.append(
                 ActivityLog(
-                    tenant_id=owner_id,
+                    tenant_id=tenant_key,
                     actor_id=rng.choice(actors),
                     entity_type="project",
                     entity_id=str(project_id),
@@ -366,24 +370,26 @@ async def seed_value_demo(
     from app.modules.projects.models import Project
 
     rows = (
-        await session.execute(select(Project.id, Project.owner_id, Project.metadata_).where(Project.id.in_(ids)))
+        await session.execute(
+            select(Project.id, Project.owner_id, Project.tenant_id, Project.metadata_).where(Project.id.in_(ids))
+        )
     ).all()
-    known = {pid: (owner, meta) for pid, owner, meta in rows}
+    known = {pid: (owner, account, meta) for pid, owner, account, meta in rows}
 
     # Demo projects only. The position that picks a volume counts only those, so
     # the adoption cohorts stay spread on an installation that also holds
     # projects of its own.
-    targets: list[tuple[uuid.UUID, uuid.UUID]] = []
+    targets: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID | None]] = []
     for project_id in ids:
         found = known.get(project_id)
         if found is None:
             continue
-        owner_id, metadata = found
+        owner_id, account_id, metadata = found
         if owner_id is None or not _is_demo_project(metadata):
             continue
-        targets.append((project_id, owner_id))
+        targets.append((project_id, owner_id, account_id))
 
-    for ordinal, (project_id, owner_id) in enumerate(targets):
+    for ordinal, (project_id, owner_id, account_id) in enumerate(targets):
         try:
             # A SAVEPOINT per project, so one project that cannot be seeded costs
             # only its own rows. Catching the exception is not enough on
@@ -391,7 +397,7 @@ async def seed_value_demo(
             # every later project would then fail on a poisoned session rather
             # than on anything wrong with itself.
             async with session.begin_nested():
-                counts = await _seed_project(session, project_id, owner_id, ordinal)
+                counts = await _seed_project(session, project_id, owner_id, ordinal, account_id=account_id)
         except Exception:
             logger.warning("Value demo seed skipped for project=%s (non-fatal)", project_id, exc_info=True)
             continue

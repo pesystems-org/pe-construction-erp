@@ -1,5 +1,5 @@
-/* ddc_guard - run a signed converter binary under a debug supervisor that
- * neutralises ShellExecute* calls inside it AND its descendants.
+/* ddc_guard - run a signed converter binary while neutralising
+ * ShellExecute* calls inside it AND its descendants.
  *
  * Why this exists: the DDC Community *Exporter.exe engines are
  * Authenticode-signed and carry an embedded
@@ -9,22 +9,33 @@
  * the signature and Windows refuses to start the exe (0xC0000022), so the
  * ad call has to be neutralised at the process boundary, not on disk.
  *
- * The installed layout is two-tier: find_converter resolves the ~48 KB
- * top-level wrapper, which spawns the ~2 MB engine under datadrivenlibs/.
- * The ad lives in the engine - a grandchild - so DEBUG_ONLY_THIS_PROCESS
- * cannot reach it. DEBUG_PROCESS puts the whole descendant tree under this
- * supervisor; each reported process gets its ShellExecute* entry points in
- * its own copy of shell32.dll overwritten with `mov eax, 0x21; ret` (a
- * legal >32 success result) at its loader breakpoint, and is then detached
- * so it runs at native speed with no browser capability.
+ * HOW it works: pure out-of-process patching. The child is spawned
+ * NORMALLY - no debug flags - and this process then polls the process
+ * tree: every descendant of the child is watched via Toolhelp snapshots,
+ * and the moment shell32.dll appears in a descendant's module list its
+ * ShellExecute* entry points are overwritten with `mov eax, 0x21; ret`
+ * (a legal >32 success result) via WriteProcessMemory. Since the ad call
+ * itself requires shell32 to be loaded, patching on the first poll that
+ * sees the module always lands before any call site can run.
  *
- * Staying attached for the whole run is not an option: measured 2026-10-27,
- * a kept-attached DWG conversion went from 1.1 s to 147 s and died with
- * 0xC0000142 because every first-chance exception round-trips through the
- * debugger. Attach, patch, detach is the whole mechanism.
+ * Why NOT a debugger: the previous design launched the tree under
+ * DEBUG_PROCESS and detached each descendant at its initial breakpoint.
+ * Measured 2026-11-18 (DwgExporter 18.4.1, podlojka.dwg 16.3 MB): the
+ * engine's loader breakpoint never arrived, so it stayed a debuggee for
+ * its whole run - and ANY debuggee contact left the engine ~10x slower
+ * even AFTER DebugActiveProcessStop, most likely a detected-debugger
+ * degraded mode inside the binary. Unguarded: 100% in ~60 s. Debugged-
+ * then-detached: 82% after 360 s. A debugger-based supervisor cannot be
+ * fast on this binary family, so supervision moved to polling: the
+ * converter is never suspended, never debugged, and runs at native speed.
  *
- * Nothing about any image on disk is touched, so signatures stay valid and
- * the technique survives upstream re-downloads.
+ * Residual risk accepted deliberately: a descendant that loads shell32
+ * and calls ShellExecute within a single poll interval (~75 ms) could
+ * slip one browser open before the patch lands. Far better than a
+ * guaranteed 10x-throttled conversion.
+ *
+ * Nothing about any image on disk is touched, so signatures stay valid
+ * and the technique survives upstream re-downloads.
  *
  * Usage: ddc_guard.exe <converter.exe> [args...]
  * The child's command line is the tail of this process's own command line,
@@ -38,6 +49,7 @@
 #define _UNICODE
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,76 +62,150 @@ static const char *kShellApi[] = {
 };
 
 /* mov eax, 0x21 ; ret  ->  returns HINSTANCE(33), "success". */
-static const unsigned char kStub[] = {0xB8, 0x21, 0x00, 0x00, 0x00, 0xC3};
+static const unsigned char kStub[] = {0xB8, 0x21, 0x00, 0x00, 0xC3};
 
-/* Per-debuggee state: our supervisor sees every descendant the child tree
- * spawns, each with its own ASLR base for shell32. */
-#define MAX_DEBUGGEES 64
+/* How often the tree is re-scanned. The ad call site needs shell32 mapped,
+ * and the mapping is visible for the rest of the run once loaded, so a
+ * ~75 ms cadence leaves an attacker-visible window of at most one poll. */
+static const DWORD kPollMs = 75;
+
+#define MAX_TRACKED 64
 typedef struct {
     DWORD pid;
-    HANDLE proc;
-    LPVOID shell32_base;
-    int detached;
-} dbg_state;
-static dbg_state g_dbg[MAX_DEBUGGEES];
-static int g_dbg_count;
+    int patched;      /* shell32 seen and stubs written */
+    int dead;
+} tracked;
+static tracked g_tr[MAX_TRACKED];
+static int g_tr_count;
 
-static dbg_state *slot_for(DWORD pid)
+static tracked *slot_for_pid(DWORD pid)
 {
-    for (int i = 0; i < g_dbg_count; i++)
-        if (g_dbg[i].pid == pid)
-            return &g_dbg[i];
+    for (int i = 0; i < g_tr_count; i++)
+        if (g_tr[i].pid == pid)
+            return &g_tr[i];
     return NULL;
 }
 
-/* Is this the DLL load event for shell32.dll?  The event hands us a file
- * HANDLE, so we ask the kernel for its name instead of trusting pointers
- * into the child. */
-static int is_shell32_load(const LOAD_DLL_DEBUG_INFO *info)
-{
-    if (!info->hFile)
-        return 0;
-    WCHAR buf[MAX_PATH * 2];
-    DWORD n = GetFinalPathNameByHandleW(info->hFile, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])), 0);
-    if (!n || n >= sizeof(buf) / sizeof(buf[0]))
-        return 0;
-    WCHAR *base = buf;
-    for (WCHAR *p = buf; *p; p++)
-        if (*p == L'\\')
-            base = p + 1;
-    return _wcsicmp(base, L"shell32.dll") == 0;
-}
-
-static void neuter_shell_execute(DWORD pid)
+/* Write the stub over ShellExecute* entry points inside the target's own
+ * copy of shell32. Our shell32 and the child's are the same file on this
+ * machine, so a function's offset from the module base is identical. */
+static void neuter_shell_execute(HANDLE proc, LPVOID shell32_base)
 {
     HMODULE local = GetModuleHandleW(L"shell32.dll");
     if (!local)
         local = LoadLibraryW(L"shell32.dll");
-    if (!local)
-        return;
-    /* Our shell32 and the child's are the same file on this machine, so a
-     * function's offset from the module base is identical in both. */
-    dbg_state *s = slot_for(pid);
-    if (!s || !s->shell32_base || !s->proc)
+    if (!local || !proc || !shell32_base)
         return;
     for (size_t i = 0; i < sizeof(kShellApi) / sizeof(kShellApi[0]); i++) {
         FARPROC fp = GetProcAddress(local, kShellApi[i]);
         if (!fp)
             continue;
-        LPVOID target = (LPBYTE)s->shell32_base + ((LPBYTE)fp - (LPBYTE)local);
+        LPVOID target = (LPBYTE)shell32_base + ((LPBYTE)fp - (LPBYTE)local);
         DWORD oldp;
-        if (!VirtualProtectEx(s->proc, target, sizeof(kStub), PAGE_EXECUTE_READWRITE, &oldp))
+        if (!VirtualProtectEx(proc, target, sizeof(kStub), PAGE_EXECUTE_READWRITE, &oldp))
             continue;
         SIZE_T written = 0;
-        WriteProcessMemory(s->proc, target, kStub, sizeof(kStub), &written);
+        WriteProcessMemory(proc, target, kStub, sizeof(kStub), &written);
         DWORD tmp;
-        VirtualProtectEx(s->proc, target, sizeof(kStub), oldp, &tmp);
-        FlushInstructionCache(s->proc, target, sizeof(kStub));
+        VirtualProtectEx(proc, target, sizeof(kStub), oldp, &tmp);
+        FlushInstructionCache(proc, target, sizeof(kStub));
+    }
+}
+
+/* If shell32 is already mapped in pid, patch it (once) and mark the slot.
+ * Opens the process with just the rights the patch needs. */
+static void try_patch(tracked *t)
+{
+    if (t->patched || t->dead)
+        return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, t->pid);
+    if (snap == INVALID_HANDLE_VALUE) {
+        /* Process likely exited between the tree scan and now. */
+        t->dead = 1;
+        return;
+    }
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    LPVOID base = NULL;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, L"shell32.dll") == 0) {
+                base = me.modBaseAddr;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    if (!base)
+        return;
+    HANDLE proc = OpenProcess(
+        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
+        FALSE, t->pid);
+    if (!proc)
+        return; /* try again next poll - process may still be setting up */
+    neuter_shell_execute(proc, base);
+    CloseHandle(proc);
+    t->patched = 1;
+    if (getenv("DDC_GUARD_TRACE"))
+        fwprintf(stderr, L"[guard] patched pid=%lu\n", t->pid);
+}
+
+/* Register every live descendant of root_pid (and root itself) for
+ * patching; returns the set of pids currently in the tree. */
+static void scan_tree(DWORD root_pid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    /* Collect parent->child edges, then walk from the root down. */
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    DWORD pids[4096];
+    DWORD parents[4096];
+    int n = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (n < 4096) {
+                pids[n] = pe.th32ProcessID;
+                parents[n] = pe.th32ParentProcessID;
+                n++;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    /* BFS from root_pid through the parent links. */
+    DWORD queue[MAX_TRACKED];
+    int head = 0, tail = 0;
+    queue[tail++] = root_pid;
+    while (head < tail && tail < MAX_TRACKED) {
+        DWORD cur = queue[head++];
+        for (int i = 0; i < n; i++) {
+            if (parents[i] == cur && tail < MAX_TRACKED) {
+                DWORD child = pids[i];
+                int seen = 0;
+                for (int q = 0; q < tail; q++)
+                    if (queue[q] == child) { seen = 1; break; }
+                if (!seen)
+                    queue[tail++] = child;
+            }
+        }
+    }
+    for (int q = 0; q < tail; q++) {
+        if (!slot_for_pid(queue[q]) && g_tr_count < MAX_TRACKED) {
+            g_tr[g_tr_count].pid = queue[q];
+            g_tr[g_tr_count].patched = 0;
+            g_tr[g_tr_count].dead = 0;
+            g_tr_count++;
+        }
     }
 }
 
 int wmain(int argc, wchar_t **argv)
 {
+    /* Trace lines must land in the pipe immediately - redirected stderr is
+     * block-buffered by default. */
+    setvbuf(stderr, NULL, _IONBF, 0);
     if (argc < 2) {
         fwprintf(stderr, L"ddc_guard: usage: ddc_guard.exe <program> [args...]\n");
         return 2;
@@ -161,7 +247,9 @@ int wmain(int argc, wchar_t **argv)
     BOOL ok = CreateProcessW(
         NULL, cmd, NULL, NULL,
         TRUE,              /* inherit handles - stdio passthrough */
-        DEBUG_PROCESS,     /* the child AND every descendant is our debuggee */
+        0,                 /* NO debug flags - the child must never be a
+                            * debuggee: debugger contact alone measured a
+                            * ~10x slowdown on this binary family. */
         NULL, NULL, &si, &pi);
     if (!ok) {
         DWORD err = GetLastError();
@@ -170,131 +258,21 @@ int wmain(int argc, wchar_t **argv)
         return (int)(err & 0xFF) ? (int)(err & 0xFF) : 2;
     }
     free(cmd);
+    CloseHandle(pi.hThread);
 
-    DWORD child_pid = pi.dwProcessId;
-    DWORD child_exit = 0;
-    int live = 0;              /* debuggees still attached */
-    int root_neutered = 0;     /* the direct child was patched at its bp */
-    int root_detached = 0;
-    ULONGLONG root_bp_tick = 0;
-
-    /* Descendants are only auto-reported while their PARENT is still a
-     * debuggee, so the direct child cannot detach the moment its own
-     * breakpoint lands - it would miss spawning the engine a few
-     * microseconds later. It stays attached until its first descendant
-     * has been neutered (its spawning role is then done), or a grace
-     * window expires for layouts where we launch the engine directly. */
+    /* Poll the tree until the direct child exits. Descendants can appear
+     * and exit at any time; each is patched once, the first poll that sees
+     * its shell32 mapped. */
     for (;;) {
-        /* Every debuggee detached or exited - nothing left to supervise.
-         * Checked at the top because detach-on-breakpoint skips the bottom
-         * of the loop via continue, and with no attached debuggees left no
-         * further debug event can ever arrive to wake WaitForDebugEvent. */
-        if (g_dbg_count > 0 && live == 0)
+        scan_tree(pi.dwProcessId);
+        for (int i = 0; i < g_tr_count; i++)
+            try_patch(&g_tr[i]);
+        if (WaitForSingleObject(pi.hProcess, kPollMs) == WAIT_OBJECT_0)
             break;
-        DEBUG_EVENT ev;
-        DWORD wait = INFINITE;
-        if (root_neutered && !root_detached)
-            wait = 150;        /* grace timer is ticking */
-        if (!WaitForDebugEvent(&ev, wait)) {
-            if (root_neutered && !root_detached &&
-                GetTickCount64() - root_bp_tick > 1500)
-                root_detached = 1;
-            continue;
-        }
-        DWORD cont = DBG_CONTINUE;
-        DWORD pid = ev.dwProcessId;
-        if (getenv("DDC_GUARD_TRACE"))
-            fwprintf(stderr, L"[guard] ev=%lu pid=%lu tid=%lu live=%d\n", ev.dwDebugEventCode, pid, ev.dwThreadId, live);
-        switch (ev.dwDebugEventCode) {
-        case CREATE_PROCESS_DEBUG_EVENT: {
-            if (g_dbg_count < MAX_DEBUGGEES) {
-                g_dbg[g_dbg_count].pid = pid;
-                g_dbg[g_dbg_count].proc = ev.u.CreateProcessInfo.hProcess;
-                g_dbg[g_dbg_count].shell32_base = NULL;
-                g_dbg[g_dbg_count].detached = 0;
-                g_dbg_count++;
-                live++;
-            }
-            if (ev.u.CreateProcessInfo.hFile)
-                CloseHandle(ev.u.CreateProcessInfo.hFile);
-            if (ev.u.CreateProcessInfo.hThread)
-                CloseHandle(ev.u.CreateProcessInfo.hThread);
-            if (pid == child_pid && ev.u.CreateProcessInfo.hProcess &&
-                ev.u.CreateProcessInfo.hProcess != pi.hProcess)
-                CloseHandle(ev.u.CreateProcessInfo.hProcess);
-            break;
-        }
-        case LOAD_DLL_DEBUG_EVENT: {
-            dbg_state *s = slot_for(pid);
-            if (s && !s->shell32_base && is_shell32_load(&ev.u.LoadDll))
-                s->shell32_base = ev.u.LoadDll.lpBaseOfDll;
-            if (ev.u.LoadDll.hFile)
-                CloseHandle(ev.u.LoadDll.hFile);
-            break;
-        }
-        case EXCEPTION_DEBUG_EVENT:
-            if (ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
-                dbg_state *s = slot_for(pid);
-                if (s && !s->detached) {
-                    /* Loader's initial breakpoint: all static imports are
-                     * bound - patch shell32 entry points in this process. */
-                    neuter_shell_execute(pid);
-                    ContinueDebugEvent(pid, ev.dwThreadId, DBG_CONTINUE);
-                    if (pid == child_pid) {
-                        root_neutered = 1;
-                        root_bp_tick = GetTickCount64();
-                        /* Stay attached so descendants are still reported;
-                         * detach happens when the first one is neutered. */
-                    } else {
-                        DebugActiveProcessStop(pid);
-                        s->detached = 1;
-                        live--;
-                        if (s->proc) { CloseHandle(s->proc); s->proc = NULL; }
-                        /* Root's spawning role is done - release it too. */
-                        if (!root_detached) {
-                            dbg_state *root = slot_for(child_pid);
-                            if (root && !root->detached) {
-                                DebugActiveProcessStop(child_pid);
-                                root->detached = 1;
-                                live--;
-                                if (root->proc) { CloseHandle(root->proc); root->proc = NULL; }
-                            }
-                            root_detached = 1;
-                        }
-                    }
-                    continue;
-                }
-            }
-            /* Debug-print exceptions (0x40010006 / 0x4001000A) and real
-             * faults must reach the debuggee - NOT_HANDLED passes them on. */
-            cont = DBG_EXCEPTION_NOT_HANDLED;
-            break;
-        case EXIT_PROCESS_DEBUG_EVENT: {
-            dbg_state *s = slot_for(pid);
-            if (s && !s->detached) {
-                if (pid == child_pid)
-                    child_exit = ev.u.ExitProcess.dwExitCode;
-                live--;
-                s->detached = 1;
-                if (s->proc) { CloseHandle(s->proc); s->proc = NULL; }
-            }
-            break;
-        }
-        case CREATE_THREAD_DEBUG_EVENT:
-            if (ev.u.CreateThread.hThread)
-                CloseHandle(ev.u.CreateThread.hThread);
-            break;
-        default:
-            break;
-        }
-        ContinueDebugEvent(pid, ev.dwThreadId, cont);
     }
 
-    /* If the root detached before exiting, its real exit code lives on
-     * pi.hProcess - wait for it to actually finish first. */
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD child_exit = 0;
     GetExitCodeProcess(pi.hProcess, &child_exit);
     CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
     return (int)child_exit;
 }

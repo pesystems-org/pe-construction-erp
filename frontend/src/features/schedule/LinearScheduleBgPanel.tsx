@@ -166,7 +166,9 @@ export function LinearScheduleBgPanel({
   const [genStartDate, setGenStartDate] = useState(
     () => scheduleStartDate?.slice(0, 10) || new Date().toISOString().slice(0, 10),
   );
-  const [genDurationDays, setGenDurationDays] = useState<number>(180);
+  // null = automatic: durations come from the КСС quantities and norms, no imposed total
+  // (legal review 2026-11-17 - a term is the tender's or the bidder's, never a static default).
+  const [genDurationDays, setGenDurationDays] = useState<number | null>(null);
   const [selectedBoqId, setSelectedBoqId] = useState<string>('');
   const [groupingMode, setGroupingMode] = useState<'smr_phases' | 'boq_sections' | 'detailed'>('smr_phases');
   const [refineInstruction, setRefineInstruction] = useState('');
@@ -207,7 +209,7 @@ export function LinearScheduleBgPanel({
       await scheduleApi.generateFromBOQ(
         scheduleId,
         resolvedBoqId,
-        Math.max(14, genDurationDays),
+        genDurationDays != null ? Math.max(14, genDurationDays) : undefined,
         groupingMode,
       );
       await scheduleApi.calculateCPM(scheduleId);
@@ -237,7 +239,7 @@ export function LinearScheduleBgPanel({
         description: textPrompt,
         preset: selectedPreset,
         start_date: genStartDate,
-        total_project_days: Math.max(14, genDurationDays),
+        ...(genDurationDays != null ? { total_project_days: Math.max(14, genDurationDays) } : {}),
         replace_existing: true,
       });
     },
@@ -522,8 +524,10 @@ export function LinearScheduleBgPanel({
                     type="number"
                     min={14}
                     max={3650}
-                    value={genDurationDays}
-                    onChange={(e) => setGenDurationDays(Math.max(14, Number(e.target.value) || 180))}
+                    value={genDurationDays ?? ''}
+                    placeholder="авто"
+                    title="Празно = продължителностите се извеждат от количествата и нормите по КСС"
+                    onChange={(e) => setGenDurationDays(e.target.value === '' ? null : Math.max(14, Number(e.target.value) || 14))}
                     className="h-10 w-full rounded-lg border border-border bg-surface-primary px-2.5 text-sm font-semibold text-content-primary"
                   />
                 </div>
@@ -599,8 +603,10 @@ export function LinearScheduleBgPanel({
                     type="number"
                     min={14}
                     max={3650}
-                    value={genDurationDays}
-                    onChange={(e) => setGenDurationDays(Math.max(14, Number(e.target.value) || 180))}
+                    value={genDurationDays ?? ''}
+                    placeholder="авто"
+                    title="Празно = продължителностите се извеждат от количествата и нормите по КСС"
+                    onChange={(e) => setGenDurationDays(e.target.value === '' ? null : Math.max(14, Number(e.target.value) || 14))}
                     className="h-9 w-24 rounded-lg border border-border bg-surface-primary px-2.5 text-xs font-semibold text-content-primary"
                   />
                 </div>

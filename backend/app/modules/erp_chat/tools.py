@@ -1353,7 +1353,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "boq_id": {"type": "string", "description": "UUID of the BOQ"},
                 "tender_id": {"type": "string", "description": "Optional EOP Tender ID (e.g. '610421' or 'T610421')"},
                 "top_up_amount": {"type": "number", "description": "Optional EUR amount to distribute across Top-N highest-valued positions"},
-                "duration_days": {"type": "integer", "description": "Target schedule duration in calendar days (e.g. 119)"},
+                "duration_days": {"type": "integer", "description": "Offered term in calendar days. Omit to use the term stated in the tender documents, or - when they state none - the term computed from the quantities, norms and crews."},
                 "output_dir": {"type": "string", "description": "Optional output directory path"},
                 "search_roots": {"type": "string", "description": "Optional pathsep-joined dirs to search for the tender's document tree (defaults to this checkout's tenderops/data)"},
             },
@@ -5230,7 +5230,7 @@ async def handle_generate_eop_tender_package(session: AsyncSession, args: dict[s
         req = TenderPackageRequest(
             tender_id=args.get("tender_id"),
             top_up_amount=float(args.get("top_up_amount") or 0.0),
-            duration_days=int(args.get("duration_days") or 119),
+            duration_days=int(args["duration_days"]) if args.get("duration_days") else None,
             output_dir=args.get("output_dir"),
             search_roots=args.get("search_roots"),
         )
@@ -5711,7 +5711,7 @@ async def handle_evaluate_tender_package(session: AsyncSession, args: dict[str, 
                 expected_days = 0
         req = TenderPackageRequest(
             tender_id=tender_id,
-            duration_days=_clamped_package_duration(expected_days) or 119,
+            duration_days=_clamped_package_duration(expected_days),
         )
         audit = validate_zop_package_files(out_dir, req, tender_intel=tender_intel, expected_positions_count=leaf_count)
 
@@ -6847,7 +6847,7 @@ async def handle_export_tender_zip(session: AsyncSession, args: dict[str, Any], 
 
             req = TenderPackageRequest(
                 tender_id=tender_id,
-                duration_days=int(args.get("duration_days") or 119),
+                duration_days=int(args["duration_days"]) if args.get("duration_days") else None,
                 output_dir=str(out_dir),
                 search_roots=args.get("search_roots"),
             )
@@ -6870,12 +6870,12 @@ async def handle_export_tender_zip(session: AsyncSession, args: dict[str, Any], 
             intel = await _asyncio.to_thread(inspect_eop_tender, f"T{tender_id}", search_roots=args.get("search_roots")) if tender_id else None
             req = TenderPackageRequest(
                 tender_id=tender_id,
-                duration_days=int(
-                    args.get("duration_days")
-                    or _clamped_package_duration(
+                # None = validate against the schedule file's own term (no static default).
+                duration_days=(
+                    int(args["duration_days"]) if args.get("duration_days")
+                    else _clamped_package_duration(
                         (intel or {}).get("schedule_constraints", {}).get("recommended_calendar_days")
                     )
-                    or 119
                 ),
             )
             audit = await _asyncio.to_thread(validate_zop_package_files, out_dir, req, tender_intel=intel)

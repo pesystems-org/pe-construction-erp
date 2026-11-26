@@ -37,6 +37,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.modules.cost_match.retrieval_bg import signature_for_text
 from app.modules.costs.corpus_gate import corpus_write_armed
+from app.modules.costs.currency import legacy_bgn_to_eur
 from app.modules.costs.kcc_universal import ParsedFile, ParsedItem
 from app.modules.costs.models import CostCatalog, CostItem
 
@@ -150,8 +151,6 @@ async def get_or_create_shared_catalog(
     )
 
 
-_BGN_PER_EUR = Decimal("1.95583")
-_BGN_MARKUP = Decimal("1.3")
 
 
 def _eur_rate(price: Decimal | None, declared_ccy: str | None) -> tuple[str, bool]:
@@ -165,7 +164,7 @@ def _eur_rate(price: Decimal | None, declared_ccy: str | None) -> tuple[str, boo
     if price is None:
         return "", False
     if (declared_ccy or "").upper() == "BGN":
-        return _rate_str(price / _BGN_PER_EUR * _BGN_MARKUP), True
+        return _rate_str(legacy_bgn_to_eur(price)), True
     return _rate_str(price), False
 
 

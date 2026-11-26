@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.json_merge import merge_metadata
+from app.modules.accounts.scope import scope_owner
 from app.modules.contacts.models import Contact
 from app.modules.contacts.repository import ContactRepository
 from app.modules.contacts.schemas import ContactCreate, ContactUpdate
@@ -147,10 +148,11 @@ class ContactService:
             currency_code=data.currency_code,
             name_translations=data.name_translations,
             notes=data.notes,
-            # ``tenant_id`` is the access gate. For single-tenant installs
-            # it equals the creator's user id so new contacts stay
-            # siloed per user. ``created_by`` stays as the audit field.
-            tenant_id=user_id,
+            # ``tenant_id`` is the access gate: the caller's account under a
+            # request (what the phase-3 flush stamp writes and refuses to
+            # see contradicted), the creator's id only outside one.
+            # ``created_by`` stays as the audit field.
+            tenant_id=scope_owner(user_id),
             created_by=user_id,
             metadata_=data.metadata,
         )

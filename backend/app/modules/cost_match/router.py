@@ -211,9 +211,18 @@ async def _run_boq_match_job(
                 "boq match job %s: JobRun failure persist failed", job["job_id"]
             )
     finally:
+        if job["status"] == "running":
+            # A cancelled task never reaches the except: mark it instead of leaving a job that
+            # polls as "running" for 45 min (same guard as the web-verify / confirm jobs).
+            job["status"] = "failed"
+            job["error"] = "job interrupted"
         job["finished_at"] = datetime.now(UTC)
         if _ACTIVE_BOQ_JOBS.get(job["boq_id"]) == job["job_id"]:
             _ACTIVE_BOQ_JOBS.pop(job["boq_id"], None)
+        if job.get("lock_token"):
+            from app.modules.boq import bulk_lock
+
+            bulk_lock.release(job["boq_id"], job["lock_token"])
 
 
 # ── Async web-verify jobs ────────────────────────────────────────────────
@@ -361,6 +370,10 @@ async def _run_confirm_job(
         job["finished_at"] = datetime.now(UTC)
         if _ACTIVE_CONFIRM_JOBS.get(job["boq_id"]) == job["job_id"]:
             _ACTIVE_CONFIRM_JOBS.pop(job["boq_id"], None)
+        if job.get("lock_token"):
+            from app.modules.boq import bulk_lock
+
+            bulk_lock.release(job["boq_id"], job["lock_token"])
 
 
 # Registered at import time, like every other module's permission block: the
@@ -538,10 +551,13 @@ async def run_boq_match(
         raise HTTPException(status_code=404, detail="BOQ not found")
     await verify_project_access(boq.project_id, user_id, session)
     service = CostMatchService(session)
+    from app.modules.boq import bulk_lock
+
     try:
-        return await service.run_boq_match(
-            boq_id=boq_id, data=data or BoqMatchRunCreate(), created_by=_as_uuid(user_id)
-        )
+        async with bulk_lock.hold(boq_id, "match"):
+            return await service.run_boq_match(
+                boq_id=boq_id, data=data or BoqMatchRunCreate(), created_by=_as_uuid(user_id)
+            )
     except LookupError:
         raise HTTPException(status_code=404, detail="BOQ not found") from None
     except BoqLockedError:
@@ -595,6 +611,13 @@ async def run_boq_match_async(
     active_id = _ACTIVE_BOQ_JOBS.get(boq_id)
     if active_id is not None and (job := _BOQ_JOBS.get(active_id)) is not None:
         return _job_response(job)
+    # One bulk writer per bill (Batch A W3): held for the job's lifetime, released by the task.
+    from app.modules.boq import bulk_lock
+
+    try:
+        _lock_token = bulk_lock.acquire(boq_id, "match")
+    except bulk_lock.BillBusy as exc:
+        raise bulk_lock.busy_http(exc) from None
 
     job_id = uuid.uuid4()
     job = {
@@ -608,6 +631,7 @@ async def run_boq_match_async(
         "lines_total": None,
         "result": None,
         "error": None,
+        "lock_token": _lock_token,
     }
     _BOQ_JOBS[job_id] = job
     _ACTIVE_BOQ_JOBS[boq_id] = job_id
@@ -760,8 +784,13 @@ async def get_matcher_telemetry(session: SessionDep) -> dict[str, Any]:
     if log_path.exists():
         recent_logs = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
 
+    from app.modules.cost_match import v2_pool as _v2_pool_tel
+
     return {
         "event_loop_lag_ms": loop_lag_ms,
+        # BUGHUNT F21: a dead pool used to be invisible ("coherent" while every match ran
+        # in-process); up / broken (retry in N s) / idle, failure count, last error.
+        "v2_pool": _v2_pool_tel.pool_state(),
         "active_boq_jobs": [
             {
                 "job_id": str(j["job_id"]),
@@ -818,12 +847,15 @@ async def confirm_boq_positions(
             status_code=409, detail="BOQ is locked and cannot take new rulings"
         )
     service = CostMatchService(session)
-    counts = await service.confirm_boq_positions(
-        boq,
-        position_ids=data.position_ids if data else None,
-        decided_by=_as_uuid(user_id),
-        learn_to_corpus=data.learn_to_corpus if data else False,
-    )
+    from app.modules.boq import bulk_lock
+
+    async with bulk_lock.hold(boq_id, "confirm"):
+        counts = await service.confirm_boq_positions(
+            boq,
+            position_ids=data.position_ids if data else None,
+            decided_by=_as_uuid(user_id),
+            learn_to_corpus=data.learn_to_corpus if data else False,
+        )
     return BoqConfirmResponse(boq_id=boq_id, **counts)
 
 
@@ -864,6 +896,13 @@ async def confirm_boq_positions_async(
     active_id = _ACTIVE_CONFIRM_JOBS.get(boq_id)
     if active_id is not None and (job := _CONFIRM_JOBS.get(active_id)) is not None:
         return _confirm_job_response(job)
+    # One bulk writer per bill (Batch A W3): held for the job's lifetime, released by the task.
+    from app.modules.boq import bulk_lock
+
+    try:
+        _lock_token = bulk_lock.acquire(boq_id, "confirm")
+    except bulk_lock.BillBusy as exc:
+        raise bulk_lock.busy_http(exc) from None
 
     job_id = uuid.uuid4()
     job = {
@@ -875,6 +914,7 @@ async def confirm_boq_positions_async(
         "finished_at": None,
         "result": None,
         "error": None,
+        "lock_token": _lock_token,
     }
     _CONFIRM_JOBS[job_id] = job
     _ACTIVE_CONFIRM_JOBS[boq_id] = job_id
@@ -1392,12 +1432,16 @@ async def bill_queue(
     it, ready for the same confirm/override/reject rulings a run-scoped
     queue accepts.
     """
+    from sqlalchemy import select
+
     from app.modules.boq.models import BOQ
 
-    boq = await session.get(BOQ, boq_id)
-    if boq is None:
+    # Header read only (hunt 2026-11-23): session.get(BOQ) pulled every position + markup
+    # through the selectin relationships just to read project_id.
+    project_id = (await session.execute(select(BOQ.project_id).where(BOQ.id == boq_id))).scalar()
+    if project_id is None:
         raise HTTPException(status_code=404, detail="BOQ not found")
-    await verify_project_access(boq.project_id, user_id, session)
+    await verify_project_access(project_id, user_id, session)
     service = CostMatchService(session)
     return await service.bill_queue(boq_id, locale=locale, offset=offset, limit=limit)
 
@@ -1417,12 +1461,14 @@ async def bill_duplicate_groups(
     reviewer picks lines out of by hand. Detection only; nothing writes a
     rate here.
     """
+    from sqlalchemy import select
+
     from app.modules.boq.models import BOQ
 
-    boq = await session.get(BOQ, boq_id)
-    if boq is None:
+    project_id = (await session.execute(select(BOQ.project_id).where(BOQ.id == boq_id))).scalar()
+    if project_id is None:
         raise HTTPException(status_code=404, detail="BOQ not found")
-    await verify_project_access(boq.project_id, user_id, session)
+    await verify_project_access(project_id, user_id, session)
     service = CostMatchService(session)
     return await service.duplicate_groups(boq_id)
 

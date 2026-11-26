@@ -44,7 +44,7 @@ import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,9 +63,15 @@ class TenderPackageRequest(BaseModel):
     budget_cap_no_vat: float | None = Field(default=None)
     top_up_amount: float = Field(default=0.0, ge=0.0)
     top_up_count: int = Field(default=10, ge=1, le=50)
-    duration_days: int = Field(default=119, ge=10, le=730)
+    # Term (calendar days). None = automatic: the term the tender documents state, else the
+    # term the work itself needs (quantities x norms / crews). No law fixes a number - ЗОП/ППЗОП
+    # leave form and term to the documentation (чл. 101 ал. 5 ЗОП); a static default was an
+    # arbitrarily imposed term (legal review 2026-11-17, ZOP_SCHEDULE_REVIEW.md 2026-11-23).
+    duration_days: int | None = Field(default=None, ge=10, le=730)
     start_date: str | None = Field(default=None, description="Optional assumed start date for the linear calendar grid (YYYY-MM-DD or DD.MM.YYYY); defaults to the 1st of next month")
-    bad_weather_pct: float = Field(default=5.0, ge=0.0, le=30.0)
+    # Weather reserve % of the term. None = only what the documents state (else none); not a
+    # legal requirement by itself.
+    bad_weather_pct: float | None = Field(default=None, ge=0.0, le=30.0)
     include_itr_staff: bool = Field(default=True)
     sek_min_score: float = Field(default=0.72, ge=0.40, le=0.99)
     output_dir: str | None = Field(default=None)
@@ -73,6 +79,10 @@ class TenderPackageRequest(BaseModel):
     # Optional pathsep-joined override of the dirs ``inspect_eop_tender`` scans
     # for the tender's document tree (see eop_search_roots for precedence).
     search_roots: str | None = Field(default=None)
+    # Set during generation (never by the caller): where the term came from and whether the
+    # work fits it - read by the audit.
+    _term_source: str | None = PrivateAttr(default=None)
+    _term_info: dict[str, Any] | None = PrivateAttr(default=None)
 
 
 def _checkout_root() -> Path:
@@ -338,7 +348,8 @@ def inspect_eop_tender(
     # ``None`` and every consumer reports it as "не е установено" - a
     # fabricated budget is a disqualification trap with a made-up ceiling.
 
-    max_days = 120
+    # The documents' own maximum term, or None - never a "usual" 120 (same rule as the budget cap).
+    max_days: int | None = None
     m_days = re.search(
         r"(?:не\s+повече\s+от|до)\s+(\d+)\s*(?:\([^)]+\)\s*)?календарни\s+дни",
         full_text,
@@ -393,6 +404,17 @@ def inspect_eop_tender(
         low_bid_pct = float(m_low.group(1))
 
     has_weather_req = bool(re.search(r"неблагоприятни\s+атмосферни\s+условия", full_text, re.I))
+    # A reserve size only when the documents state one next to that requirement.
+    weather_pct_doc: float | None = None
+    weather_days_doc: int | None = None
+    m_wx = re.search(r"неблагоприятни\s+атмосферни\s+условия[^\n]{0,160}", full_text, re.I)
+    if m_wx:
+        m_wp = re.search(r"(\d+(?:[.,]\d+)?)\s*%", m_wx.group(0))
+        m_wd = re.search(r"(\d+)\s*(?:\([^)]*\)\s*)?(?:календарни\s+|работни\s+)?дни", m_wx.group(0), re.I)
+        if m_wp:
+            weather_pct_doc = float(m_wp.group(1).replace(",", "."))
+        if m_wd:
+            weather_days_doc = int(m_wd.group(1))
     has_wf_diag_req = bool(re.search(r"диаграма\s+на\s+работната\s+ръка", full_text, re.I))
     has_mh_diag_req = bool(re.search(r"диаграма\s+на\s+механизацията", full_text, re.I))
     has_test_req = bool(re.search(r"проби\s+и\s+изпитвания", full_text, re.I))
@@ -508,9 +530,11 @@ def inspect_eop_tender(
         },
         "schedule_constraints": {
             "max_calendar_days": max_days,
-            "recommended_calendar_days": max(1, max_days - 1),
-            "bad_weather_reserve_pct": 5.0 if has_weather_req else None,
-            "bad_weather_reserve_days": (max(1, round((max_days - 1) * 0.05)) if has_weather_req else None),
+            # The offer may use the full stated term; no invented "-1" margin.
+            "recommended_calendar_days": max_days,
+            "bad_weather_reserve_required": has_weather_req,
+            "bad_weather_reserve_pct": weather_pct_doc,
+            "bad_weather_reserve_days": weather_days_doc,
             "start_milestone": "Протокол обр. 2/2а за откриване на строителна площадка (Наредба № 3/31.07.2003 г.)",
             "end_milestone": "Констативен акт обр. 15 за установяване годността за приемане на строежа (Наредба № 3/31.07.2003 г.)",
             "requires_workforce_diagram": has_wf_diag_req,
@@ -811,7 +835,8 @@ def validate_zop_package_files(
     max_drm = float(ceilings.get("max_drm_pct") or req.drm_pct or 30.0)
     max_dsr = float(ceilings.get("max_dsr_pct") or req.dsr_pct or 8.0)
     max_prof = float(ceilings.get("max_profit_pct") or req.profit_pct or 10.0)
-    max_cal_days = int(sched_c.get("max_calendar_days") or max(120, req.duration_days))
+    # The documents' maximum term, or None when they set none - never an assumed 120.
+    max_cal_days: int | None = int(sched_c["max_calendar_days"]) if sched_c.get("max_calendar_days") else None
 
     kss_rates = []
     zero_rates = 0
@@ -838,6 +863,10 @@ def validate_zop_package_files(
     unpriced_resources = 0
     indicator_mismatches = 0
     cur_section_cls = ""
+    # Generic in-house plugs: one labour row + one lump "к-т" material and nothing else - a price
+    # shown as an analysis without a real resource breakdown (warning, not a removal reason).
+    plug_analyses = 0
+    blk_rows: dict[str, list[str]] = {"Труд": [], "Материали": [], "Механизация": []}
 
     for r, row_vals in enumerate(ws_an.iter_rows(values_only=True), start=1):
         if not row_vals:
@@ -863,6 +892,10 @@ def validate_zop_package_files(
         elif s_b.endswith("— общо") or s_b.startswith("Директни"):
             cur_section_cls = ""
 
+        if s_a.startswith("Анализ №"):
+            blk_rows = {"Труд": [], "Материали": [], "Механизация": []}
+        if isinstance(a_v, (int, float)) and s_b and cur_section_cls in blk_rows:
+            blk_rows[cur_section_cls].append(str(row_vals[2] if len(row_vals) > 2 else "").strip().lower())
         if isinstance(a_v, (int, float)) and s_b:
             q_r = float(d_v or 0)
             k_r = float(e_v or 0)
@@ -908,6 +941,9 @@ def validate_zop_package_files(
             cell_vals[f"G{r}"] = val
             if s_b.startswith("Ед. цена"):
                 an_final_rates.append(val)
+                if (len(blk_rows["Труд"]) == 1 and len(blk_rows["Материали"]) == 1
+                        and not blk_rows["Механизация"] and blk_rows["Материали"][0] in ("к-т", "к-кт", "компл.")):
+                    plug_analyses += 1
 
     cent_mismatches = [
         (gno, desc, k_rate, an_final_rates[idx])
@@ -937,6 +973,17 @@ def validate_zop_package_files(
     shift_8h_violations = 0
     lg_daily_workers: list[int] = []
     lg_mach_by_code: dict[str, list[int]] = {}
+    clamped_tasks = 0
+    task_chd_total = 0.0
+
+    def _day_no(v: Any) -> int | None:
+        txt = str(v or "").strip()
+        if not txt.startswith("Ден"):
+            return None
+        try:
+            return int(txt.split()[-1])
+        except ValueError:
+            return None
 
     for row_vals in ws_lg.iter_rows(values_only=True):
         if not row_vals or len(row_vals) < lg_fixed:
@@ -959,6 +1006,13 @@ def validate_zop_package_files(
                 scheduled_kcc_tasks += 1
             dur_v = float(row_vals[_c_dur] or 0)
             wrk_v = float(row_vals[_c_wrk] or 0)
+            if lg_fixed == 15 and code_s.startswith("Поз."):
+                task_chd_total += float(row_vals[_c_lh] or 0)
+                d_s, d_e = _day_no(row_vals[12]), _day_no(row_vals[13])
+                # Working days can never exceed the calendar span - a task whose span is
+                # shorter than its own duration was piled onto a day, not scheduled.
+                if d_s and d_e and dur_v > (d_e - d_s + 1):
+                    clamped_tasks += 1
             lh_v = float(row_vals[_c_lh] or 0) * (8.0 if lg_fixed == 15 else 1.0)
             tol = (wrk_v * 8.0 + 0.5) if lg_fixed == 15 else 0.5
             if dur_v > 0 and wrk_v > 0 and abs(lh_v - (dur_v * wrk_v * 8.0)) > tol:
@@ -970,6 +1024,7 @@ def validate_zop_package_files(
 
     wf_days = 0
     wf_sync_mismatches = 0
+    wf_exec_man_days = 0.0
     for row_vals in ws_wf.iter_rows(values_only=True):
         if not row_vals:
             continue
@@ -978,6 +1033,7 @@ def validate_zop_package_files(
             wf_days += 1
             d_i = int(m_d.group(1)) - 1
             w_sum = int(row_vals[2] or 0) + int(row_vals[3] or 0) + int(row_vals[4] or 0) + int(row_vals[5] or 0)
+            wf_exec_man_days += float(row_vals[5] or 0)
             if int(row_vals[2] or 0) != 1 or int(row_vals[3] or 0) != 1 or int(row_vals[4] or 0) != 1:
                 shift_8h_violations += 1
             if d_i < len(lg_daily_workers) and w_sum != lg_daily_workers[d_i]:
@@ -999,6 +1055,20 @@ def validate_zop_package_files(
                     if int(row_vals[2 + m_idx] or 0) != lg_mach_by_code[m_code][d_i]:
                         mh_sync_mismatches += 1
 
+    term_info = req._term_info or {}
+    term_total = int(req.duration_days or sched_day_cols)
+    term_offered = term_info.get("offered_days") if term_info else req.duration_days
+    term_fits = term_offered is None or sched_day_cols <= int(term_offered)
+    _src = term_info.get("source") or ("operator" if req.duration_days else "computed")
+    term_src_txt = {
+        "documents": f"{term_offered} дни по документацията",
+        "operator": f"{term_offered} дни, предложен от участника",
+    }.get(_src, f"{sched_day_cols} дни, изведен от количествата и нормите")
+    doc_max_txt = f"макс. {max_cal_days} дни" if max_cal_days else "не ограничава срока"
+    acts_txt = "да" if has_akt2 and has_akt15 else "не"
+    weather_required = bool(sched_c.get("bad_weather_reserve_required")) or float(req.bad_weather_pct or 0) > 0
+    weather_txt = "да" if has_weather_row else ("ЛИПСВА (изисква се)" if weather_required else "не се изисква")
+    labour_ok = task_chd_total <= 0 or wf_exec_man_days >= 0.99 * task_chd_total
     exp_cnt = expected_positions_count if expected_positions_count is not None else len(kss_rates)
     cap_str = f"{float(cap_val):,.2f} € (резерв {float(cap_val) - total_no_vat:,.2f} €)" if cap_val else "не е зададен таван"
 
@@ -1011,7 +1081,8 @@ def validate_zop_package_files(
         {
             "check": "2. Покритие с Анализи и Посочени Разходни Норми (ТНС/УСН/Фирмена норма)",
             "passed": len(an_final_rates) == len(kss_rates) and norm_citations_count >= len(kss_rates) and unpriced_resources == 0,
-            "detail": f"{len(an_final_rates)}/{len(kss_rates)} анализи, {norm_citations_count} норми, {unpriced_resources} неоценени ресурси",
+            "detail": f"{len(an_final_rates)}/{len(kss_rates)} анализи, {norm_citations_count} норми, {unpriced_resources} неоценени ресурси"
+            + (f" | ВНИМАНИЕ: {plug_analyses} анализа са фирмени без разбивка (1 ред труд + 1 обобщен материал к-т)" if plug_analyses else ""),
         },
         {
             "check": "3. Ценообразуващи Показатели във Всеки Анализ (Договор Чл. 4 / Образец 2)",
@@ -1029,9 +1100,25 @@ def validate_zop_package_files(
             "detail": f"Оферта {total_no_vat:,.2f} € <= {cap_str}",
         },
         {
-            "check": "6. Линеен График: Срок, Акт 2/2а -> Акт 15, 5% Лошо Време и 100% Позиции по КСС",
-            "passed": sched_day_cols == req.duration_days and sched_day_cols <= max_cal_days and has_akt2 and has_akt15 and has_weather_row and scheduled_kcc_tasks == len(kss_rates),
-            "detail": f"Ден 1 ÷ Ден {sched_day_cols} (макс. {max_cal_days} дни), {scheduled_kcc_tasks}/{len(kss_rates)} СМР дейности, Акт 2/15 + 5% резерв",
+            "check": "6. Линеен График: Срок (източник), Акт 2/2а -> Акт 15, Изпълнимост и 100% Позиции по КСС",
+            "passed": (
+                sched_day_cols == term_total
+                and (max_cal_days is None or sched_day_cols <= max_cal_days)
+                and term_fits
+                and clamped_tasks == 0
+                and has_akt2 and has_akt15
+                and (has_weather_row or not weather_required)
+                and scheduled_kcc_tasks == len(kss_rates)
+            ),
+            "detail": (
+                f"Ден 1 ÷ Ден {sched_day_cols} | срок: {term_src_txt}"
+                f" | документация: {doc_max_txt}"
+                f" | {scheduled_kcc_tasks}/{len(kss_rates)} СМР дейности | Акт 2/2а и 15: {acts_txt}"
+                f" | резерв лошо време: {weather_txt}"
+                f" | наслагани дейности: {clamped_tasks}"
+                + ("" if term_fits else f" | НЕИЗПЪЛНИМО в {term_offered} дни: работите изискват {sched_day_cols} дни")
+                + ("" if max_cal_days is None or sched_day_cols <= max_cal_days else f" | НАД максималния срок {max_cal_days} дни")
+            ),
         },
         {
             "check": "7. Постоянен ИТР Състав (ТР, ЕКК, ДЛБЗ) и Дневна Смяна 8 ч. (ТС Чл. 3.3.4 — без нощен труд)",
@@ -1040,8 +1127,15 @@ def validate_zop_package_files(
         },
         {
             "check": "8. Пълен Ден-по-Ден Синхрон: Линеен График <-> Работна Ръка <-> 18 Вида Механизация",
-            "passed": wf_days == req.duration_days and mh_days == req.duration_days and mh_types_cols >= 18 and wf_sync_mismatches == 0 and mh_sync_mismatches == 0,
-            "detail": f"Раб. ръка: {wf_days} дни ({wf_sync_mismatches} разм.) | Механизация: {mh_days} дни, {mh_types_cols} машини ({mh_sync_mismatches} разм.)",
+            "passed": (
+                wf_days == term_total and mh_days == term_total and mh_types_cols >= 18
+                and wf_sync_mismatches == 0 and mh_sync_mismatches == 0 and labour_ok
+            ),
+            "detail": (
+                f"Раб. ръка: {wf_days} дни ({wf_sync_mismatches} разм.) | Механизация: {mh_days} дни, {mh_types_cols} машини ({mh_sync_mismatches} разм.)"
+                f" | изпълнители {wf_exec_man_days:,.0f} ч.дни спрямо {task_chd_total:,.0f} ч.дни труд в дейностите"
+                + ("" if labour_ok else " - РАБОТНАТА РЪКА НЕ ПОКРИВА ТРУДА")
+            ),
         },
         {
             "check": "9. Хигиена на Файловете и Форматиране (7 колони A..G, 0 чужди референции / Excel грешки)",
@@ -1067,6 +1161,20 @@ def validate_zop_package_files(
         "budget_cap_no_vat_eur": cap_val,
         "within_budget_cap": within_budget,
         "schedule_duration_days": sched_day_cols,
+        "schedule_term": {
+            "source": _src,
+            "offered_days": term_offered,
+            "needed_days": sched_day_cols,
+            "fits": term_fits,
+            "documents_max_days": max_cal_days,
+            "clamped_tasks": clamped_tasks,
+        },
+        "labour_reconciliation": {
+            "workforce_exec_man_days": round(wf_exec_man_days, 1),
+            "schedule_task_man_days": round(task_chd_total, 1),
+            "covered": labour_ok,
+        },
+        "plug_analyses": plug_analyses,
         "itr_roles_count": len(itr_rows),
         "output_dir": str(out_dir),
         "compliance_checks": compliance_checks,
@@ -1257,10 +1365,19 @@ async def generate_boq_tender_package(
             req.contingency_pct = float(tender_intel["contingency_pct"])
         if tender_intel.get("budget_cap_no_vat_eur") is not None:
             req.budget_cap_no_vat = float(tender_intel["budget_cap_no_vat_eur"])
-        rec_days = int(sched_c.get("recommended_calendar_days") or 119)
-        max_days = int(sched_c.get("max_calendar_days") or 120)
-        if req.duration_days == 119 or req.duration_days > max_days:
-            req.duration_days = rec_days
+        # Term source (legal review 2026-11-17): the operator's term, else the documents' term,
+        # else computed from the work by the schedule writer. An operator term above the
+        # documents' maximum is kept and reported by the audit, never silently rewritten.
+        doc_days = sched_c.get("recommended_calendar_days") or sched_c.get("max_calendar_days")
+        if req.duration_days is not None:
+            req._term_source = "operator"
+        elif doc_days:
+            req.duration_days = int(doc_days)
+            req._term_source = "documents"
+        if req.bad_weather_pct is None and sched_c.get("bad_weather_reserve_pct") is not None:
+            req.bad_weather_pct = float(sched_c["bad_weather_reserve_pct"])
+    if req._term_source is None:
+        req._term_source = "operator" if req.duration_days is not None else "computed"
 
     boq_row = (
         await session.execute(
@@ -1844,6 +1961,24 @@ BG_MONTHS = ["януари", "февруари", "март", "април", "ма
 BG_WD = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
 
 
+def _term_text(info: dict[str, Any] | None, total_days: int) -> str:
+    """Schedule header text: the term and where it comes from (offered vs needed)."""
+    info = info or {}
+    src = info.get("source")
+    offered = info.get("offered_days")
+    if src == "documents":
+        head = f"{offered} календарни дни - срокът, посочен в документацията за обществената поръчка."
+    elif src == "operator":
+        head = f"{offered} календарни дни - срок, предложен от участника."
+    else:
+        head = (f"{total_days} календарни дни - срок, изведен от количествата по КСС, нормите на труд "
+                "и предвидените екипи (документацията не определя срок).")
+    if offered and total_days > offered:
+        head += (f" ВНИМАНИЕ: при нормите и екипите в графика работите изискват {total_days} календарни дни - "
+                 f"с {total_days - offered} дни над предложения срок.")
+    return head
+
+
 def write_general_linear_schedule(
     wb: openpyxl.Workbook,
     positions: list[dict[str, Any]],
@@ -1871,13 +2006,12 @@ def write_general_linear_schedule(
     )
 
     ws = wb.create_sheet("Линеен График")
-    total_days = max(10, int(req.duration_days or 119))
-    weather_days = max(1, round(total_days * (req.bad_weather_pct / 100.0)))
-    test_days = max(2, min(5, total_days // 25))
-    handover_days = max(2, min(3, total_days // 40))
-    prep_days = max(2, min(3, total_days // 40))
+    # Term: offered (operator / documents) or None = computed from the work. The weather
+    # reserve exists only when the documents state it or the operator sets it (legal review
+    # 2026-11-17: neither the 119 days nor a 5 % reserve is a statutory requirement).
+    offered_days: int | None = int(req.duration_days) if req.duration_days else None
+    weather_pct = float(req.bad_weather_pct or 0.0)
     fixed_cols = 15
-    total_cols = fixed_cols + total_days
 
     # ── Assumed start anchor: relative contract days on a real calendar ──────
     start_dt: date | None = None
@@ -1894,17 +2028,30 @@ def write_general_linear_schedule(
     hol0 = holidays_bg(start_dt.year)
     while start_dt.weekday() >= 5 or start_dt in hol0:
         start_dt += timedelta(days=1)
-    day_dates = [start_dt + timedelta(days=i) for i in range(total_days)]
-    holidays: set[date] = set()
-    for yr in {d.year for d in day_dates}:
-        holidays |= holidays_bg(yr)
-    non_work = {i for i, d in enumerate(day_dates) if d.weekday() >= 5 or d in holidays}
-    work_grid = [i for i in range(total_days) if i not in non_work]
+    _hol_cache: dict[int, set[date]] = {}
 
-    smr_start = prep_days + 1
-    smr_end = max(smr_start + 1, total_days - weather_days - test_days - handover_days - 1)
-    smr_wd = [g for g in work_grid if smr_start - 1 <= g <= smr_end - 1]
-    smr_budget_wd = max(1, len(smr_wd))
+    def _window(total: int) -> dict[str, Any]:
+        """Calendar layout of a term of ``total`` days: prep / SMR / weather / tests / handover."""
+        w_days = round(total * weather_pct / 100.0) if weather_pct > 0 else 0
+        t_days = max(2, min(5, total // 25))
+        h_days = max(2, min(3, total // 40))
+        p_days = max(2, min(3, total // 40))
+        dates = [start_dt + timedelta(days=i) for i in range(total)]
+        hols: set[date] = set()
+        for yr in {d.year for d in dates}:
+            if yr not in _hol_cache:
+                _hol_cache[yr] = holidays_bg(yr)
+            hols |= _hol_cache[yr]
+        nw = {i for i, d in enumerate(dates) if d.weekday() >= 5 or d in hols}
+        grid = [i for i in range(total) if i not in nw]
+        s_start = p_days + 1
+        s_end = max(s_start + 1, total - w_days - t_days - h_days - 1)
+        return {
+            "weather_days": w_days, "test_days": t_days, "handover_days": h_days, "prep_days": p_days,
+            "day_dates": dates, "holidays": hols, "non_work": nw, "work_grid": grid,
+            "smr_start": s_start, "smr_end": s_end,
+            "smr_wd": [g for g in grid if s_start - 1 <= g <= s_end - 1],
+        }
 
     # ── Per-position recipe metrics: ч.ч./ед. and мсм/ед. from the same
     #    analyses that priced the KСС (l_out/m_out rows carry per-unit qty) ──
@@ -2027,7 +2174,9 @@ def write_general_linear_schedule(
         return last_end
 
     plan_span = _layout() + 1 if section_plans else 0
-    if plan_span > smr_budget_wd and section_plans:
+    natural_span = plan_span
+    smr_budget_wd = max(1, len(_window(offered_days)["smr_wd"])) if offered_days else plan_span
+    if offered_days and plan_span > smr_budget_wd and section_plans:
         # Pass 1 — scale durations down via bigger crews (ч.дни stays fixed)
         factor = smr_budget_wd / plan_span
         for sp in section_plans:
@@ -2042,7 +2191,7 @@ def write_general_linear_schedule(
         plan_span = _layout() + 1
     # Pass 2 — parallel workfronts (separate crews) inside the widest phases
     guard = 0
-    while plan_span > smr_budget_wd and guard < 32:
+    while offered_days and plan_span > smr_budget_wd and guard < 32:
         guard += 1
         cand = max(
             (sp for sp in section_plans if sp.get("chains", 1) < len(sp["tasks"])),
@@ -2053,6 +2202,38 @@ def write_general_linear_schedule(
             break
         cand["chains"] = cand.get("chains", 1) + 1
         plan_span = _layout() + 1
+
+    # ── Term = offered term when the work fits it, else the real end day ─────
+    # Overflowing activities used to be clamped onto the last SMR day (export BOQ_f43c6815:
+    # 109/139 ended on "Ден 106"), so the plan "fitted" any term. Now the grid grows to the day
+    # the work actually ends and the shortfall is recorded for the audit - never hidden.
+    total_days = max(10, offered_days or (plan_span + 8))
+    win = _window(total_days)
+    while plan_span > len(win["smr_wd"]) and total_days < 20000:
+        total_days += max(1, plan_span - len(win["smr_wd"]))
+        win = _window(total_days)
+    if not offered_days:
+        # computed term: trim back to the smallest term the work fits in
+        while total_days > 10:
+            trial = _window(total_days - 1)
+            if plan_span > len(trial["smr_wd"]):
+                break
+            total_days -= 1
+            win = trial
+    weather_days, test_days = win["weather_days"], win["test_days"]
+    handover_days, prep_days = win["handover_days"], win["prep_days"]
+    day_dates, holidays, non_work = win["day_dates"], win["holidays"], win["non_work"]
+    work_grid, smr_start, smr_end, smr_wd = win["work_grid"], win["smr_start"], win["smr_end"], win["smr_wd"]
+    total_cols = fixed_cols + total_days
+    req._term_info = {
+        "source": req._term_source or ("operator" if offered_days else "computed"),
+        "offered_days": offered_days,
+        "needed_days": total_days,
+        "fits": offered_days is None or total_days <= offered_days,
+        "natural_smr_work_days": natural_span,
+        "weather_pct": weather_pct,
+    }
+    req.duration_days = total_days
 
     def _ord_to_grid(o: int) -> int:
         if not smr_wd:
@@ -2198,20 +2379,22 @@ def write_general_linear_schedule(
     w_wd = work_days_in(w_s, w_e)
     t_wd = work_days_in(t_s, t_e)
     h_wd = work_days_in(h_s, h_e)
-    sched_rows.extend([
-        {
-            "type": "weather", "code": f"РЕЗЕРВ {req.bad_weather_pct:.0f}%", "norms": "",
-            "name": f"ДНИ ЗА НЕБЛАГОПРИЯТНИ АТМОСФЕРНИ УСЛОВИЯ — {req.bad_weather_pct:.0f}% от общия срок за изпълнение ({w_span} календарни дни)",
+    # Weather reserve only when the documents state one or the operator set one.
+    if w_span > 0:
+        sched_rows.append({
+            "type": "weather", "code": f"РЕЗЕРВ {weather_pct:g}%", "norms": "",
+            "name": f"ДНИ ЗА НЕБЛАГОПРИЯТНИ АТМОСФЕРНИ УСЛОВИЯ — {weather_pct:g}% от общия срок за изпълнение ({w_span} календарни дни)",
             "unit": "кал. дни", "qty": w_span, "norm_hh": None, "chd": float(2 * w_wd), "msm": None,
             "s_day": w_s, "e_day": w_e, "w_days": w_wd, "dep": f"{prev_sec_code} (КН)",
             "workers": 2, "mach_list": [], "mach_label": "Дежурен екип за водоотвеждане и защита",
             "is_crit": True, "all_days": False,
-        },
+        })
+    sched_rows.extend([
         {
             "type": "testing", "code": f"ЕТАП {ROMAN[len(section_plans) + 1] if len(section_plans) + 1 < len(ROMAN) else 'XIII'}", "norms": "",
             "name": "ИЗВЪРШВАНЕ НА НЕОБХОДИМИТЕ ПРОБИ, ИЗМЕРВАНИЯ, НАСТРОЙКИ И ИЗПИТВАНИЯ",
             "unit": "к-т", "qty": 1, "norm_hh": None, "chd": float(4 * t_wd), "msm": float(t_wd),
-            "s_day": t_s, "e_day": t_e, "w_days": t_wd, "dep": f"РЕЗЕРВ {req.bad_weather_pct:.0f}% (КН)",
+            "s_day": t_s, "e_day": t_e, "w_days": t_wd, "dep": (f"РЕЗЕРВ {weather_pct:g}% (КН)" if w_span > 0 else f"{prev_sec_code} (КН)"),
             "workers": 4, "mach_list": [("Сервизен автомобил", 1)],
             "mach_label": "Сервизен автомобил с измервателна лаборатория – 1 бр.",
             "is_crit": True, "all_days": False,
@@ -2262,13 +2445,15 @@ def write_general_linear_schedule(
         "2. СРОК ЗА ИЗПЪЛНЕНИЕ (т. I.1 от Образец № 1):",
         "",
         "",
-        f"{total_days} календарни дни. Начало: Ден 1 — подписване на Протокол за откриване на строителна площадка и определяне на строителна линия и ниво (Приложение № 2/2а към чл. 7, ал. 3, т. 2 от Наредба № 3/31.07.2003 г.). Край: Ден {total_days} — съставяне на Констативен акт за установяване годността за приемане на строежа (Приложение № 15 към чл. 7, ал. 3, т. 15 от Наредба № 3/31.07.2003 г.). Относителни дни — условно начало: {start_dt.strftime('%d.%m.%Y')} г.",
+        _term_text(req._term_info, total_days) + f" Начало: Ден 1 — подписване на Протокол за откриване на строителна площадка и определяне на строителна линия и ниво (Приложение № 2/2а към чл. 7, ал. 3, т. 2 от Наредба № 3/31.07.2003 г.). Край: Ден {total_days} — съставяне на Констативен акт за установяване годността за приемане на строежа (Приложение № 15 към чл. 7, ал. 3, т. 15 от Наредба № 3/31.07.2003 г.). Относителни дни — условно начало: {start_dt.strftime('%d.%m.%Y')} г.",
     ])
     ws.append([
         "3. ДНИ ЗА НЕБЛАГОПРИЯТНИ АТМОСФЕРНИ УСЛОВИЯ:",
         "",
         "",
-        f"Предвидени са {req.bad_weather_pct:.0f}% от общия срок за изпълнение ({w_span} календарни дни: Ден {w_s} ÷ Ден {w_e}), включени в общия срок от {total_days} календарни дни, за компенсиране на неблагоприятни метеорологични условия (валежи, ниски температури, влажност).",
+        (f"Предвидени са {weather_pct:g}% от общия срок за изпълнение ({w_span} календарни дни: Ден {w_s} ÷ Ден {w_e}), включени в общия срок от {total_days} календарни дни, за компенсиране на неблагоприятни метеорологични условия (валежи, ниски температури, влажност)."
+         if w_span > 0 else
+         "Не е предвиден отделен резерв за неблагоприятни атмосферни условия - документацията не посочва такъв и участникът не е задал."),
     ])
     ws.append([
         "4. ОБХВАТ И ТЕХНОЛОГИЧНА ПОСЛЕДОВАТЕЛНОСТ (т. II от Образец № 1):",
@@ -2282,8 +2467,9 @@ def write_general_linear_schedule(
         "",
         "Гаранционните срокове са не по-кратки от минималните по Наредба № 2 от 31.07.2003 г. за въвеждане в експлоатация на строежите в Р България и текат от датата на констативния протокол за приемане на СМР. Участникът приема всички условия на Възложителя и проекта на договор.",
     ])
+    legend_wx = f"[Синьо-зелено] Резерв {weather_pct:g}% ({w_span} дни) лошо време   |   " if w_span > 0 else ""
     ws.append([
-        f"ЛЕГЕНДА НА ГРАФИКА:   [Синьо] СМР дейност по КСС (с брой раб./ден)   |   [Червено] Критичен път (CPM)   |   [Синьо-зелено] Резерв {req.bad_weather_pct:.0f}% ({w_span} дни) лошо време   |   [Зелено] Проби, изпитвания и предаване   |   [Сиво] Почивни/празнични дни   |   [◆ Златно] Акт обр. 2 / 14 / 15",
+        f"ЛЕГЕНДА НА ГРАФИКА:   [Синьо] СМР дейност по КСС (с брой раб./ден)   |   [Червено] Критичен път (CPM)   |   {legend_wx}[Зелено] Проби, изпитвания и предаване   |   [Сиво] Почивни/празнични дни   |   [◆ Златно] Акт обр. 2 / 14 / 15",
     ])
 
     fixed_headers = [

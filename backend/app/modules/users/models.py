@@ -28,6 +28,13 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(50), nullable=False, default="editor")
     locale: Mapped[str] = mapped_column(String(10), nullable=False, default="en")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Cross-account power (security audit 2026-11-26, phase 2). ``role ==
+    # "admin"`` is becoming "admin of my account"; this flag is "admin of the
+    # platform". Phase 2 only records it (backfilled true for every active
+    # admin at migration time); phase 3 moves the scope bypasses onto it.
+    is_platform_admin: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Tracks when the password was last changed. Tokens issued (`iat`) before
     # this timestamp are considered invalid - see dependencies.get_current_user.

@@ -602,10 +602,7 @@ async def create_cost_item(
     ``get_owned_catalog``. Items with no ``catalog_id`` keep going into the
     shared global catalogue as before.
     """
-    if data.catalog_id is not None:
-        owner_id = _parse_user_uuid((user or {}).get("sub"))
-        is_admin = (user or {}).get("role") == "admin"
-        await catalog_service.get_owned_catalog(data.catalog_id, owner_id=owner_id, is_admin=is_admin)
+    await _require_corpus_write_right(data.catalog_id, user, catalog_service)
     if (data.source or "") == "custom":
         # "Save to my database" mints a timestamp-coded row per click;
         # identical evidence already sitting there is the same answer, so
@@ -1418,7 +1415,7 @@ async def resource_price_stats(
 @router.post(
     "/resource-prices/{region}/seed/",
     response_model=ResourceSeedResponse,
-    dependencies=[Depends(RequirePermission("costs.update"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def seed_resource_prices(
     region: str,
@@ -1445,7 +1442,7 @@ async def seed_resource_prices(
 @router.put(
     "/resource-prices/{region}/{resource_key:path}",
     response_model=ResourcePriceRow,
-    dependencies=[Depends(RequirePermission("costs.update"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def set_resource_price(
     region: str,
@@ -1479,7 +1476,7 @@ async def set_resource_price(
 
 @router.post(
     "/resource-prices/{region}/bulk/",
-    dependencies=[Depends(RequirePermission("costs.update"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def set_resource_prices_bulk(
     region: str,
@@ -1499,7 +1496,7 @@ async def set_resource_prices_bulk(
 @router.post(
     "/resource-prices/{region}/reprice/",
     response_model=RepriceResponse,
-    dependencies=[Depends(RequirePermission("costs.update"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def reprice_region_endpoint(
     region: str,
@@ -1536,7 +1533,7 @@ async def reprice_region_endpoint(
     # shared catalogue is an administrative act, so it is gated like the
     # reprice endpoints above rather than like a read. Contrast
     # ``/load-cwicr/{db_id}``, which stays viewer-level on purpose.
-    dependencies=[Depends(RequirePermission("costs.update"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def load_base_market(
     base_region: str,
@@ -2153,7 +2150,7 @@ async def qdrant_smoke_search(
 
 @router.post(
     "/vector/index/",
-    dependencies=[Depends(RequirePermission("costs.create"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
     # Either ``JSONResponse`` (when the vector backend is unavailable → 503)
     # or a plain ``dict`` (happy path). FastAPI can't auto-derive a single
     # response model from that union, and we want the bare-dict happy-path
@@ -2382,7 +2379,7 @@ _LOCAL_VECTOR_MAX_ROWS = 100_000
 
 @router.post(
     "/vector/load-github/{db_id}",
-    dependencies=[Depends(RequirePermission("costs.create"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def load_vector_from_github(
     db_id: str,
@@ -2668,7 +2665,7 @@ _GITHUB_SNAPSHOT_FILES.setdefault("ZH_CHINA", _GITHUB_SNAPSHOT_FILES["ZH_SHANGHA
 
 @router.post(
     "/vector/restore-snapshot/{db_id}",
-    dependencies=[Depends(RequirePermission("costs.create"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def restore_qdrant_snapshot(
     db_id: str,
@@ -3073,7 +3070,7 @@ async def list_v3_catalogues() -> dict:
 
 @router.post(
     "/catalogues-v3/{region}/install",
-    dependencies=[Depends(RequirePermission("costs.create"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def install_v3_catalogue(
     region: str,
@@ -3884,6 +3881,30 @@ async def _enforce_item_catalog_ownership(
     await catalog_service.get_owned_catalog(item.catalog_id, owner_id=owner_id, is_admin=is_admin)
 
 
+async def _require_corpus_write_right(
+    catalog_id: Any,
+    user: dict[str, Any] | None,
+    catalog_service: CostCatalogService,
+) -> None:
+    """WRITE gate for one cost row (BUGHUNT F13, operator decision 2026-11-23).
+
+    The shared corpus (``catalog_id IS NULL``) changes only through an admin action or a
+    sanctioned lane - this replaces the old "shared rows are editable by anyone with the
+    permission" contract. Rows in a user-owned catalog stay writable by their owner (or an
+    admin); a non-owner gets the same masked 404 as ``get_owned_catalog``.
+    """
+    is_admin = (user or {}).get("role") == "admin"
+    if catalog_id is None:
+        if not is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="Shared corpus rows are admin-only; save into your own catalog instead.",
+            )
+        return
+    owner_id = _parse_user_uuid((user or {}).get("sub"))
+    await catalog_service.get_owned_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
+
+
 # The ``:uuid`` convertor is load-bearing, do not drop it back to a bare
 # ``{item_id}``. Starlette matches routes in registration order, so an
 # unconstrained catch-all here swallows every later single-segment literal
@@ -3984,6 +4005,9 @@ async def update_cost_item(
     """
     existing = await service.get_cost_item(item_id)
     await _enforce_item_catalog_ownership(existing, user, catalog_service)
+    await _require_corpus_write_right(existing.catalog_id, user, catalog_service)
+    if data.catalog_id is not None and data.catalog_id != existing.catalog_id:
+        await _require_corpus_write_right(data.catalog_id, user, catalog_service)
     item = await service.update_cost_item(item_id, data)
     return CostItemResponse.model_validate(item)
 
@@ -4013,6 +4037,7 @@ async def delete_cost_item(
     """
     existing = await service.get_cost_item(item_id)
     await _enforce_item_catalog_ownership(existing, user, catalog_service)
+    await _require_corpus_write_right(existing.catalog_id, user, catalog_service)
     await service.delete_cost_item(item_id, actor_id=_parse_user_uuid(user.get("sub")))
 
 
@@ -4027,10 +4052,13 @@ async def delete_cost_item(
 )
 async def bulk_import_cost_items(
     data: list[CostItemCreate],
-    _user_id: CurrentUserId,
+    user: CurrentUserPayload,
     service: CostItemService = Depends(_get_service),
+    catalog_service: CostCatalogService = Depends(_get_catalog_service),
 ) -> list[CostItemResponse]:
     """Bulk import cost items. Skips duplicates by code."""
+    for catalog_id in {d.catalog_id for d in data}:
+        await _require_corpus_write_right(catalog_id, user, catalog_service)
     items = await service.bulk_import(data)
     if items:
         _invalidate_cost_cache()
@@ -5813,21 +5841,13 @@ async def get_base_catalog(session: SessionDep) -> dict:
     # frontend calls this one without a slash too. Prior version had a stray
     # trailing slash that caused 404 Not Found on every region click.
     "/load-cwicr/{db_id}",
-    # Any authenticated user can load a CWICR regional database. The data
-    # is public reference content (no confidentiality), and gating it to
-    # editor+ would block viewers from completing onboarding. Permission
-    # ``costs.read`` (VIEWER level) is used instead of ``costs.create``.
-    #
-    # Deliberately viewer-level even though the sibling
-    # ``/base-market/{base_region}/{market_token}`` is editor-level, so please
-    # do not "even these up". This one only ever populates a region that was
-    # empty: it early-returns ``already_loaded`` when the region has rows, and
-    # only swaps the work-item language when ``imported > 0``. It therefore
-    # cannot overwrite established shared state the way the market switch can,
-    # and it sits in the first-run path (the onboarding wizard and the database
-    # setup page), where raising the gate would lock a viewer out of the very
-    # step they are in the middle of.
-    dependencies=[Depends(RequirePermission("costs.read"))],
+    # ADMIN-ONLY (BUGHUNT F14, operator decision 2026-11-23). This used to be
+    # viewer-level for the first-run wizard ("only fills an EMPTY region"), but a
+    # load mints thousands of rows into the SHARED corpus, which the scope-less
+    # matching fallback can then surface - corpus rows change only through an
+    # admin action or a sanctioned lane. The onboarding /provision job and the
+    # sibling /base-market switch are admin-only for the same reason.
+    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
 )
 async def load_cwicr_database(
     db_id: str,

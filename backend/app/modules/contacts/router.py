@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.upload_guards import reject_if_xlsx_bomb
 from app.dependencies import CurrentUserId, RequirePermission, SessionDep, verify_project_access
+from app.modules.accounts.scope import scope_owner
 from app.modules.contacts.models import Contact
 from app.modules.contacts.schemas import (
     CONTACT_TYPES,
@@ -60,6 +61,9 @@ def _get_service(session: SessionDep) -> ContactService:
 # Tenancy gate: v2.3.1 promotes the ``tenant_id`` column to the primary
 # access filter. ``created_by`` remains as an audit field and as a
 # fallback for rows inserted before the backfill migration ran.
+# Since the accounts rollout (audit F14) the key is the caller's ACCOUNT
+# (``scope_owner``), never the bare user id: that is what the phase-3
+# flush stamp writes, and a writer that disagreed with it got refused.
 
 
 async def _is_admin(session: AsyncSession, user_id: str | None) -> bool:
@@ -87,7 +91,8 @@ async def _require_contact_access(
 ) -> Contact:
     """Load a contact and verify the caller owns it or is an admin.
 
-    Access is granted when the contact's ``tenant_id`` matches the caller,
+    Access is granted when the contact's ``tenant_id`` matches the caller's
+    account (``scope_owner``),
     with a fallback to ``created_by`` for rows inserted before the v2.3.1
     migration backfilled tenant_id. Legacy rows with neither field set
     are treated as admin-only.
@@ -108,7 +113,7 @@ async def _require_contact_access(
     if await _is_admin(session, user_id):
         return contact
 
-    caller = str(user_id)
+    caller = scope_owner(user_id)
     tenant = getattr(contact, "tenant_id", None)
     created_by = getattr(contact, "created_by", None)
     if (tenant is not None and str(tenant) == caller) or (
@@ -165,7 +170,7 @@ async def list_contacts(
     _sort_aliases = {"name": "company_name", "email": "primary_email"}
     resolved_sort = _sort_aliases.get(sort_by, sort_by) if sort_by else None
 
-    owner_filter: str | None = None if await _is_admin(session, user_id) else user_id
+    owner_filter: str | None = None if await _is_admin(session, user_id) else scope_owner(user_id)
     items, total = await service.list_contacts(
         contact_type=contact_type,
         country_code=country_code,
@@ -210,7 +215,7 @@ async def search_contacts(
 
     Scoped to the caller's own contacts; admins see everything.
     """
-    owner_filter: str | None = None if await _is_admin(session, user_id) else user_id
+    owner_filter: str | None = None if await _is_admin(session, user_id) else scope_owner(user_id)
     items, total = await service.list_contacts(
         search=q,
         contact_type=contact_type,
@@ -250,7 +255,7 @@ async def contact_stats(
     Stats are scoped to the caller's own contacts; admins see global
     aggregates.
     """
-    owner_filter: str | None = None if await _is_admin(session, user_id) else user_id
+    owner_filter: str | None = None if await _is_admin(session, user_id) else scope_owner(user_id)
     raw = await service.get_stats(owner_id=owner_filter)
     return ContactStatsResponse(
         total=raw["total"],
@@ -277,7 +282,7 @@ async def contact_tag_facets(
     service: ContactService = Depends(_get_service),
 ) -> dict[str, Any]:
     """Return ``[{tag, count}, ...]`` sorted by count desc."""
-    owner_filter: str | None = None if await _is_admin(session, user_id) else user_id
+    owner_filter: str | None = None if await _is_admin(session, user_id) else scope_owner(user_id)
     facets = await service.tag_facets(owner_id=owner_filter, limit=limit)
     return {"items": [{"tag": t, "count": c} for t, c in facets]}
 
@@ -304,7 +309,7 @@ async def contacts_by_company(
 
     Scoped to the caller's own contacts; admins see everything.
     """
-    owner_filter: str | None = None if await _is_admin(session, user_id) else user_id
+    owner_filter: str | None = None if await _is_admin(session, user_id) else scope_owner(user_id)
     items, total = await service.list_by_company(
         company_name,
         owner_id=owner_filter,
@@ -840,7 +845,7 @@ async def export_contacts(
 
     Mirrors the tenant-scope filter used by ``list_contacts`` /
     ``search_contacts`` / ``get_stats`` - admins see every row, everyone
-    else only sees contacts whose ``tenant_id`` matches their user id (with
+    else only sees contacts whose ``tenant_id`` matches their account (with
     a ``created_by`` fallback for pre-v2.3.1 rows). The earlier
     implementation ran a plain ``select(Contact).where(is_active)`` with no
     owner filter and exported every tenant's data to anyone with the
@@ -848,7 +853,7 @@ async def export_contacts(
     """
     stmt = select(Contact).where(Contact.is_active.is_(True))
     if not await _is_admin(session, user_id):
-        caller = str(user_id)
+        caller = scope_owner(user_id)
         stmt = stmt.where(
             or_(
                 Contact.tenant_id == caller,

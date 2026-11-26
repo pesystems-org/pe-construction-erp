@@ -450,6 +450,42 @@ def sanitise_overrides(data: Any) -> dict[str, dict[str, Any]]:
 _appearance_cache: dict[str, tuple[tuple[int, int], dict[str, Any], dict[str, dict[str, Any]]]] = {}
 
 
+def split_record(data: Any) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """``(workspace look, overrides)`` from one stored record, both sanitised.
+
+    The one reader of the record shape, shared by the file and the account
+    overlay so the two can never disagree about what a record means.
+    """
+    clean = sanitise(data)
+    overrides = sanitise_overrides(data.get("overrides")) if isinstance(data, dict) else {}
+    return clean, overrides
+
+
+def make_record(workspace: dict[str, Any], overrides: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The stored shape for ``(workspace, overrides)``: empty when both say nothing.
+
+    The workspace look is written only when it differs from the platform
+    default, so a record that only carries overrides keeps following the
+    platform default for the rest. Mirrors what :func:`_store` writes to the
+    file, for the account overlay.
+    """
+    record: dict[str, Any] = dict(workspace) if workspace != DEFAULT_APPEARANCE else {}
+    if overrides:
+        record["overrides"] = overrides
+    return record
+
+
+def _account_overlay() -> dict[str, Any] | None:
+    """The current account's stored appearance record, or ``None`` (use the file)."""
+    try:
+        from app.modules.accounts.settings import SETTING_PDF_APPEARANCE, account_setting
+
+        value = account_setting(SETTING_PDF_APPEARANCE)
+    except Exception:  # noqa: BLE001 - the file is always a valid fallback
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _forget_appearance(data_dir: Path | None) -> None:
     """Drop any cached parse of the appearance file.
 
@@ -470,6 +506,10 @@ def _read_stored(data_dir: Path | None) -> tuple[dict[str, Any], dict[str, dict[
     Fresh copies each call. Never raises: every failure path logs and falls
     back to the platform default with no overrides.
     """
+    # Audit phase 4: the account's stored look first, the platform file after.
+    overlay = _account_overlay()
+    if overlay is not None:
+        return split_record(overlay)
     path = appearance_path(data_dir)
     key = str(path)
     try:
@@ -497,8 +537,7 @@ def _read_stored(data_dir: Path | None) -> tuple[dict[str, Any], dict[str, dict[
     except ValueError:
         logger.warning("Ignoring corrupt document appearance file at %s", path)
         return dict(DEFAULT_APPEARANCE), {}
-    clean = sanitise(data)
-    overrides = sanitise_overrides(data.get("overrides")) if isinstance(data, dict) else {}
+    clean, overrides = split_record(data)
     _appearance_cache[key] = (stamp, dict(clean), _copy_overrides(overrides))
     return dict(clean), overrides
 
@@ -552,9 +591,7 @@ def _store(workspace: dict[str, Any], overrides: dict[str, dict[str, Any]], data
     Best effort: a failed write is logged, never raised.
     """
     path = appearance_path(data_dir)
-    record: dict[str, Any] = dict(workspace) if workspace != DEFAULT_APPEARANCE else {}
-    if overrides:
-        record["overrides"] = overrides
+    record = make_record(workspace, overrides)
     try:
         if record:
             path.parent.mkdir(parents=True, exist_ok=True)

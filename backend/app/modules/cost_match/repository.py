@@ -666,6 +666,15 @@ class CostBaseRepository:
             )
         if catalog_id is not None:
             stmt = stmt.where(CostItem.catalog_id == catalog_id)
+        else:
+            # Audit phase 3: without a pinned catalog the base is "the shared
+            # market plus MY account's catalogs" - never another account's
+            # confirmed prices. No clause outside a request / for platform admins.
+            from app.modules.accounts.pricing import visible_cost_item_clause
+
+            clause = visible_cost_item_clause(CostItem)
+            if clause is not None:
+                stmt = stmt.where(clause)
         return stmt
 
     async def refresh_bg_signatures(
@@ -690,11 +699,10 @@ class CostBaseRepository:
         # current forever. Recompute for refresh; the memo only serves the
         # run's snapshot pinning.
         self._scope_stamps.pop((cost_source, region, catalog_id), None)
-        stamp = await self._scope_stamp(
-            cost_source=cost_source, region=region, catalog_id=catalog_id
-        )
-        if stamp in _GLOBAL_BG_SNAPSHOTS:
-            return 0
+        # No "snapshot exists => already re-signed" shortcut (F1, 2026-11-22):
+        # that held only while find_candidates re-signed before building its
+        # snapshot. Snapshots are now built over unwritten rows (stale ones
+        # signed in memory), so this lane always asks SQL what is stale.
 
         stmt = self._scoped(cost_source=cost_source, region=region, catalog_id=catalog_id)
         stmt = stmt.where(sql_current_signature(CostItem).is_not(True))
@@ -788,6 +796,7 @@ class CostBaseRepository:
                     sql_description(CostItem).label('txt'),
                     CostItem.metadata_['canonical_work'].label('sig'),
                     sql_current_signature(CostItem).label('current'),
+                    CostItem.metadata_['work_context'].label('ctx'),
                 )
                 .order_by(CostItem.code.asc(), CostItem.id.asc())
             )
@@ -797,13 +806,31 @@ class CostBaseRepository:
             # on a worker thread so the event loop keeps serving requests
             # while the snapshot builds (same starvation class as
             # candidate_ids below; the scorer already rides to_thread).
+            # A row whose stored signature is missing/stale (fresh import, or a
+            # vocab/catalog change before the re-sign lane ran) is signed IN
+            # MEMORY with the lane's own formula (signature_metadata):
+            # recall sees the current identity, the corpus is never written
+            # (F1, 2026-11-22 - matching must not write oe_costs_item).
+            from app.modules.cost_match.work_catalog import work_metadata
+            from app.modules.cost_match.work_context import effective_work
+
             def _fill(idx: Any, rows_: Any) -> None:
-                for item_id, code, text, sig, current in rows_:
-                    work = sig.get('work') if isinstance(sig, dict) else {}
-                    idx.add(item_id, work, fold_confusables(text or ''), bool(current), code)
+                for item_id, code, text, sig, current, ctx in rows_:
+                    if current:
+                        work = sig.get('work') if isinstance(sig, dict) else {}
+                    else:
+                        parents = [p for p in ctx if isinstance(p, str)] if isinstance(ctx, list) else []
+                        work = work_metadata(effective_work(text or '', parents)).get('work') or {}
+                    idx.add(item_id, work, fold_confusables(text or ''), True, code)
 
             await asyncio.to_thread(_fill, index, raw_rows)
             self._bg_snapshots[key] = index
+            # One snapshot per scope (hunt 2026-11-23): the stamp carries the corpus counters,
+            # so every corpus write minted a new key and the old ~1.4 GB copy stayed until the
+            # dict passed 8 entries (up to 9 full copies). Only the newest stamp is ever read,
+            # so older entries of the SAME scope (stamp[:3]) are dropped on insert.
+            for old_stamp in [k for k in _GLOBAL_BG_SNAPSHOTS if k[:3] == stamp[:3]]:
+                _GLOBAL_BG_SNAPSHOTS.pop(old_stamp, None)
             if len(_GLOBAL_BG_SNAPSHOTS) > 8:
                 _GLOBAL_BG_SNAPSHOTS.clear()
             _GLOBAL_BG_SNAPSHOTS[stamp] = index
@@ -860,17 +887,17 @@ class CostBaseRepository:
         if bg_plan is not None:
             if bg_plan.blocked_reason:
                 return []
-            # Refresh once per scope per repository instance (one match run):
-            # the scan is a full-corpus JSONB predicate, and repeating it on
-            # every scored line turned a 19k-row base into ~500 full scans per
-            # run. A run reads a snapshot anyway - signatures landing mid-run
-            # are next run's concern. Direct calls still always refresh.
-            scope_key = (cost_source, region, catalog_id)
-            if scope_key not in self._bg_refreshed:
-                await self.refresh_bg_signatures(
-                    cost_source=cost_source, region=region, catalog_id=catalog_id
-                )
-                self._bg_refreshed.add(scope_key)
+            # Matching NEVER writes the corpus (AGENTS.md canon). The stale-
+            # signature re-mint used to run here once per match run
+            # (refresh_bg_signatures -> arm_corpus_write -> UPDATE
+            # oe_costs_item.metadata), so every user BOQ match rewrote corpus
+            # rows - after a vocabulary change, up to the whole corpus inside
+            # one request (measured 2026-11-22: _score_line attempted the
+            # UPDATE on its first line; 44 rows stale). Re-signing is now the
+            # sanctioned lane scripts/resign_corpus_signatures.py, run after
+            # any vocabulary / work_catalog change. Until then stale rows are
+            # recalled through their stored signatures - ScopeSignatureIndex
+            # never consulted the ``current`` flag, so recall is unchanged.
             snapshot = await self._bg_snapshot(
                 cost_source=cost_source, region=region, catalog_id=catalog_id
             )

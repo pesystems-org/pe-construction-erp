@@ -75,6 +75,13 @@ def test_repository_filters_current_signatures_before_limits(monkeypatch) -> Non
                 codes = {row.code for row in result}
                 assert codes == {'WALL', 'OTHER_PRICE', 'SYNONYM', 'SPEC', 'LOCALIZED', 'SPACED'}
                 assert len(result) > 1
+                # F1 canon: matching never writes the corpus - unsigned rows are
+                # recalled through in-memory signatures, the DB stays unsigned.
+                for row in rows:
+                    await session.refresh(row)
+                    assert not (isinstance(row.metadata_, dict) and 'canonical_work' in row.metadata_)
+                # The sanctioned lane signs them; a second pass finds nothing stale.
+                assert await repository.refresh_bg_signatures(cost_source='operator', region='BG') > 0
                 assert await repository.refresh_bg_signatures(cost_source='operator', region='BG') == 0
                 assert 'canonical_work' not in rows[-1].metadata_
                 assert 'canonical_work' not in next(row for row in rows if row.code == 'OUTSIDE').metadata_

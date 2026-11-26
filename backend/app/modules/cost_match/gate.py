@@ -9,6 +9,7 @@ proposal card, so an auditor can replay why a row was refused.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from app.modules.cost_match.sign import (
     Signature,
@@ -27,6 +28,54 @@ from app.modules.cost_match.vocab.synonyms_bg import (
     family_entailed_residuals,
     sibling_forms,
 )
+
+# Residual-word tolerance (BUGHUNT F5, 2026-11-23): bill text is typed by hand. Same-work
+# pairs were vetoed on "цветно"/"цвятно", "гъвкав"/"гъвкъв", "горещопоц."/"горещопоцинкована"
+# and Latin-for-Cyrillic lookalikes ("PP" vs "РР"). A residual word counts as covered when
+# the other side carries it with lookalikes folded, with ONE letter different (6+ letters),
+# or as a truncation sharing 6+ leading letters. Short words stay exact.
+_LOOKALIKE = str.maketrans("aceopxykmtbh", "асеорхукмтвн")
+_NEAR_MIN = 6
+
+
+def _one_edit(a: str, b: str) -> bool:
+    """True when a and b differ by exactly one insertion, deletion or substitution."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:]
+    return a[i:] == b[i + 1:]
+
+
+@lru_cache(maxsize=262144)
+def _fold_word(word: str) -> str:
+    """Lowercase + Latin-lookalike fold, once per distinct word (perf Tier A2, 2026-11-23:
+    the per-term x per-cover-word refold was 15 M translate calls on a 667-line run)."""
+    return word.lower().translate(_LOOKALIKE)
+
+
+def _near_covered(term: str, cover) -> bool:
+    t = _fold_word(term)
+    for c in cover:
+        c2 = _fold_word(str(c))
+        if t == c2:
+            return True
+        if len(t) >= _NEAR_MIN and len(c2) >= _NEAR_MIN:
+            if _one_edit(t, c2):
+                return True
+            k = min(len(t), len(c2))
+            if k >= _NEAR_MIN and t[:k] == c2[:k]:
+                return True
+    return False
+
+
+def _covered(terms, cover) -> bool:
+    return all(t in cover or _near_covered(t, cover) for t in terms)
 
 # Families priced on either side of the area/volume fold: brickwork is per
 # m² by doctrine, and layered earthwork (topsoil strip by depth, excavation
@@ -66,7 +115,7 @@ _IDENTITY_SPECS = frozenset({
 # (state_*, temp_*) the values contradict each other, so a row carrying a
 # different value of a dimension the query asserts cannot prove same-work.
 _VALUE_ATTR_DIMS = frozenset({"state", "temp", "arity", "glazing", "orient",
-                              "opening", "door_class"})
+                              "opening", "door_class", "cargo"})
 
 # ``mortar`` is a binder GENUS, not a species: asking "цименто-пясъчен
 # разтвор" prices the same patching work as a вароциментова мазилка row.
@@ -157,6 +206,11 @@ class GateStep:
 
 _IN = VoterVerdict(True, None)
 
+# Pass steps carry no per-pair data, and GateStep is frozen: one shared instance per stage
+# instead of a fresh object for every passed stage of every gate call (perf Tier A1,
+# 2026-11-23 - 21.5 M throwaway objects on a 667-line run).
+_PASS = {g: GateStep(g, "pass") for g in ('family', 'family_proof', 'identity', 'op_class', 'unit_class', 'spec_window', 'spec_presence', 'chapter', 'op_direction', 'op_scope', 'material', 'object_location', 'attr_conflict', 'residual_proof', 'residual', 'accessory_scope')}
+
 
 def _families_conflict(a: Signature, b: Signature) -> bool:
     """Different families conflict unless BOTH sides mention the other's
@@ -185,6 +239,28 @@ def _units_compatible(a: Signature, b: Signature) -> bool:
     return False
 
 
+def effective_query_op_class(q_sig: Signature) -> str | None:
+    """The query's op-class as the op_class stage reads it (a verbless object line
+    claims BOTH). Shared with index.voters_in's group pre-check so the two can
+    never disagree."""
+    return q_sig.op_class or (
+        "BOTH" if q_sig.object_family and not q_sig.operations else None
+    )
+
+
+def admits_cell_key(q_sig: Signature, r_sig: Signature) -> bool:
+    """The gate stages that read ONLY the row's (family, op-class, unit-class):
+    family_proof, op_class, unit_class. False here means gate() vetoes the row
+    at one of those stages; True decides nothing (the full gate still runs).
+    Rows sharing that key share this answer, so voters_in evaluates it once
+    per key (perf, 2026-11-23)."""
+    if bool(q_sig.object_family) != bool(r_sig.object_family):
+        return False
+    if not op_classes_compatible(effective_query_op_class(q_sig), r_sig.op_class):
+        return False
+    return _units_compatible(q_sig, r_sig)
+
+
 def _gate_steps(q_sig: Signature, r_sig: Signature):
     """The ordered veto stages, yielded as they evaluate.
 
@@ -199,7 +275,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"object family {q_sig.object_family!r} vs {r_sig.object_family!r}",
         )
         return
-    yield GateStep("family", "pass")
+    yield _PASS["family"]
     # Unproven vetoes: a voter must carry positive evidence of the asked
     # work. Silence is not agreement - a row that never signed an object
     # family ("Пясък", "БЕТОНОВОЗ") or a query that names no object cannot
@@ -211,7 +287,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"object family proven on one side only ({q_sig.object_family!r} vs {r_sig.object_family!r})",
         )
         return
-    yield GateStep("family_proof", "pass")
+    yield _PASS["family_proof"]
     # A query carrying neither family nor residual is a bare code or noise -
     # "C.3.1" has no work identity, so EVERY silent row looks compatible.
     # Two empties are not evidence of anything: unresolved, not a median.
@@ -246,7 +322,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             "identity proven by word-roots containment",
         )
     else:
-        yield GateStep("identity", "pass")
+        yield _PASS["identity"]
     # Bill convention, query side only: a verbless object line is a work
     # order for delivery+installation - "спирателни кранове ф1/2" [бр.]
     # prices the mounted valve, it does not mean "direction unknown".
@@ -255,23 +331,21 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
     # vote. Corpus rows keep their honest-neutral None: a bare corpus
     # row is genuinely ambiguous (it may be a supply price), so the
     # default is never minted onto stored signatures.
-    eff_q_class = q_sig.op_class or (
-        "BOTH" if q_sig.object_family and not q_sig.operations else None
-    )
+    eff_q_class = effective_query_op_class(q_sig)
     if not op_classes_compatible(eff_q_class, r_sig.op_class):
         yield GateStep(
             "op_class", "veto", f"opclass_mismatch:{eff_q_class}:{r_sig.op_class}",
             f"op-class {eff_q_class!r} vs {r_sig.op_class!r}",
         )
         return
-    yield GateStep("op_class", "pass")
+    yield _PASS["op_class"]
     if not _units_compatible(q_sig, r_sig):
         yield GateStep(
             "unit_class", "veto", f"unit_mismatch:{q_sig.unit_class}:{r_sig.unit_class}",
             f"unit class {q_sig.unit_class!r} vs {r_sig.unit_class!r}",
         )
         return
-    yield GateStep("unit_class", "pass")
+    yield _PASS["unit_class"]
     conflict = spec_conflict(q_sig, r_sig)
     if conflict:
         q_decl, r_decl = declared_specs(q_sig), declared_specs(r_sig)
@@ -280,7 +354,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"{conflict}: query {sorted(q_decl.get(conflict) or [])} vs candidate {sorted(r_decl.get(conflict) or [])}",
         )
         return
-    yield GateStep("spec_window", "pass")
+    yield _PASS["spec_window"]
     missing = sorted(
         cls for cls in declared_specs(q_sig).keys() & _IDENTITY_SPECS
         if cls not in declared_specs(r_sig)
@@ -291,7 +365,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"candidate silent on identity spec(s): {', '.join(missing)}",
         )
         return
-    yield GateStep("spec_presence", "pass")
+    yield _PASS["spec_presence"]
     if (
         q_sig.chapter
         and r_sig.chapter
@@ -302,7 +376,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"chapter {q_sig.chapter!r} vs {r_sig.chapter!r}",
         )
         return
-    yield GateStep("chapter", "pass")
+    yield _PASS["chapter"]
     q_ops, r_ops = primary_ops(q_sig), primary_ops(r_sig)
     # A bare family/material line is op-silent by grammar, not by meaning:
     # "Мозаечна мазилка водоустойчива 1,5мм" [м2] asks the applied-plaster
@@ -327,7 +401,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
                 f"query op(s) {sorted(q_ops)} not proven by candidate op(s) {sorted(r_ops)}",
             )
             return
-    yield GateStep("op_direction", "pass")
+    yield _PASS["op_direction"]
     # Real ops must agree modulo bundled ancillary ops: a row performing
     # extra REAL work (install+repair patching vs install-only new paving)
     # or missing asked-for real work is a different priced item. Ancillary
@@ -338,6 +412,13 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
     # Lines with a real headline op never reach this subtraction with
     # ancillary members - primary_ops already stripped them.
     extra = (q_ops ^ r_ops) - (ANCILLARY_OPS - _STANDALONE_PRICED_OPS)
+    # Rider forgiveness needs a shared standalone headline: "изкоп с натоварване и
+    # превоз" vs "изкоп" share excavate, so load/haul ride along. When NEITHER side
+    # carries a standalone priced op, the riders ARE the work - "Превоз на земни маси"
+    # vs "Уплътняване на земни почви" vs "Натоварване с багер" are separate bill
+    # positions and must not collapse to an empty op set (BUGHUNT F6, 2026-11-23).
+    if not (q_ops & _STANDALONE_PRICED_OPS) and not (r_ops & _STANDALONE_PRICED_OPS):
+        extra = q_ops ^ r_ops
     # Replacement-cycle forgiveness: when the query bundles "демонтаж" into
     # an install line on permanent work, an install-only row is still the
     # same priced item - the removal scope is forgiven (never the reverse:
@@ -355,7 +436,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"different op scope - asymmetric real op(s): {','.join(sorted(extra))}",
         )
         return
-    yield GateStep("op_scope", "pass")
+    yield _PASS["op_scope"]
     # Material evidence: parquet and asphalt are both "flooring", but they
     # are different work at different prices. Every material the query
     # names must be covered by the row's declared materials (the materonym
@@ -392,7 +473,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"uncovered material(s) {sorted(uncov)} - query {sorted(q_mat)} vs candidate {sorted(set(r_sig.materials))}",
         )
         return
-    yield GateStep("material", "pass")
+    yield _PASS["material"]
     # Object-type locations: an adjectival surface qualifier is part of
     # WHAT the object is - "покривни сифон" is a roof siphon, a different
     # product than "подови сифон". Two sides that both prove object
@@ -412,7 +493,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"object location {sorted(q_objloc)} vs {sorted(r_objloc)}",
         )
         return
-    yield GateStep("object_location", "pass")
+    yield _PASS["object_location"]
     # Value-dimension attributes: "ново изграждане" (state_new) vs
     # "ремонт на съществуваща настилка" (state_existing), "временни знаци"
     # (temp_temporary) vs "постоянни" (temp_permanent) - the values inside
@@ -431,7 +512,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
     if attr_veto:
         yield GateStep("attr_conflict", "veto", attr_veto, attr_evidence)
         return
-    yield GateStep("attr_conflict", "pass")
+    yield _PASS["attr_conflict"]
     # Same-work proof inside the family: the residual evidence (the words
     # the dictionary could not place) must be subset-compatible in either
     # direction - "изкоп за земно легло" ({земн,легл}) votes on the richer
@@ -474,25 +555,25 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
         q_res
         and not r_res
         and not q_res <= set(q_sig.inclusions)
-        and not q_res <= (r_expand | entailed)
+        and not _covered(q_res, r_expand | entailed)
     ):
         yield GateStep(
             "residual_proof", "veto", "residual_unproven",
             f"query residual {sorted(q_res)} unproven - candidate signed no residual",
         )
         return
-    yield GateStep("residual_proof", "pass")
+    yield _PASS["residual_proof"]
     if (
         q_res
         and r_res
-        and not (q_res <= (r_expand | entailed) or r_res <= (q_expand | entailed))
+        and not (_covered(q_res, r_expand | entailed) or _covered(r_res, q_expand | entailed))
     ):
         yield GateStep(
             "residual", "veto", f"work_mismatch:{','.join(sorted(q_res ^ r_res))}",
             f"residual terms differ: {','.join(sorted(q_res ^ r_res))}",
         )
         return
-    yield GateStep("residual", "pass")
+    yield _PASS["residual"]
     # Extra residual on the candidate is presumptive context (corpus rows
     # describe richly: пласт, покритиет) - EXCEPT roots that head accessory
     # work lines (ъгли/ръбохранител = corner-bead scope). Those name a
@@ -504,7 +585,7 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
             f"candidate adds accessory scope: {','.join(sorted(extra_scope))}",
         )
         return
-    yield GateStep("accessory_scope", "pass")
+    yield _PASS["accessory_scope"]
 
 
 def gate(
@@ -522,7 +603,8 @@ def gate(
     """
     steps: list[GateStep] = []
     for step in _gate_steps(q_sig, r_sig):
-        steps.append(step)
+        if trace:
+            steps.append(step)
         if step.result == "veto":
             verdict = VoterVerdict(False, step.veto)
             return (verdict, steps) if trace else verdict

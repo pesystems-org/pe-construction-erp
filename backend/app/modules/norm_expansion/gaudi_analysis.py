@@ -24,6 +24,7 @@ what it can prove, and the unpriced remainder stays visible.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 import time
@@ -57,6 +58,12 @@ class _LoopBreath:
             await asyncio.sleep(0)
             self.deadline = time.perf_counter() + self._BREATH_BUDGET_S
 
+
+# Call sites gate on the deadline inline (perf Tier A3, 2026-11-23): awaiting tick() itself
+# built a coroutine per loop iteration - 6.4 M of them on a 2,000-line auto-norm pass.
+# tick() re-checks the deadline, so yielding behaviour is unchanged.
+_now = time.perf_counter
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,6 +80,8 @@ from app.modules.cost_match.matcher import (
 from app.modules.cost_match.work_catalog import canonical_work, definitions
 from app.modules.cost_match.source_labels import extract_tender_id
 from app.modules.cost_match.vocab.materials_bg import material_covers
+
+logger = logging.getLogger(__name__)
 
 # Task matching is IDF-weighted coverage, not the mapper's raw-token score:
 # frequent tokens (монтаж, доставка - they fill half the book) are cheap,
@@ -294,6 +303,34 @@ _KCC_TAIL_CUT_RE = re.compile(
     r"извозване\s+на\s+строителни|съгласно\s+проект|по\s+детайл)\b.*$",
     re.IGNORECASE,
 )
+
+# Per-unit tail ('... за 1 бр', '(за 1 м2)') - the same item quoted per unit. Stripped on
+# BOTH sides of the exact-name check (item 1 / F11, 2026-11-23).
+_UNIT_TAIL_RE = re.compile(
+    r"[\s,;.]*\(?\s*за\s+1\s*(?:бр|брой|м2|м3|м²|м³|кв\.?\s*м|куб\.?\s*м|м\.?\s*л|лм|м|кг|т|тон|"
+    r"компл|к-т|комплект)\.?\s*\)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _core_cut(s: str | None) -> str:
+    """KCC wrap-up tail cut that must leave a real work head (>=3 words of 4+ letters).
+
+    Unguarded, a line STARTING with a tail phrase ('Натоварване и извозване на строителни
+    отпадъци ...') was cut down to 'Натоварване и', and dozens of different library rows
+    collapsed onto that stub as "exact" matches (item 1 / F11, 2026-11-23).
+    """
+    s = s or ""
+    m = _KCC_TAIL_CUT_RE.search(s)
+    if not m:
+        return s
+    head = s[: m.start()]
+    return head if len([t for t in _tokens(head) if len(t) >= 4]) >= 3 else s
+
+
+def _name_key(s: str | None) -> str:
+    """Exact-name key under the query's own normalizer (deabbreviate -> normalize -> corrupt fold)."""
+    return re.sub(r"[^0-9a-zа-я]+", "", _fold_corrupt_chars(normalize_text(deabbreviate(s or ""))))
 
 
 def _core_tokens(s: str | None) -> frozenset[str]:
@@ -1266,7 +1303,8 @@ async def _collapse_variant_families(
     seen: set[tuple[str, Any, Any]] = set()
     _breath = _LoopBreath()
     for c in out:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         key = (_family_head(c["name"]), c["book_id"], c["unit"])
         fams.setdefault(key, []).append(c)
         if key not in seen:
@@ -1278,7 +1316,8 @@ async def _collapse_variant_families(
     else:
         result = []
         for key, _ in order:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             members = fams[key]
             if len(members) == 1:
                 result.append(members[0])
@@ -1403,7 +1442,8 @@ async def _collapse_variant_families(
         ).all()
         recipe_rows = {}
         for j, k, g, q in rows:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             recipe_rows.setdefault(j, []).append((k, int(g), Decimal(str(q))))
     has_recipe = {j for j, rs in recipe_rows.items() if rs}
     for c in result:
@@ -1431,7 +1471,8 @@ async def _collapse_variant_families(
 
     bucket_label = {0: "труд", 1: "материали", 2: "механизация"}
     for rep_c, variants in members_of:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         # Uniform-factor twins: same resource vector scaled by exactly
         # 10/100/1000 on every row - the inflated member is the defect.
         by_sig: dict[tuple, list[dict[str, Any]]] = {}
@@ -1519,6 +1560,26 @@ _NORM_MAT_OR_SPEC_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=262144)
+def _ct_index(ct: frozenset[str]) -> tuple[tuple[tuple[str, frozenset[int]], ...], dict[str, tuple[str, ...]]]:
+    """Per candidate token set, built once (perf 2026-11-23): (sorted words that belong to
+    a synonym group, with their groups) and {first 4 letters: sorted words of length >= 4}.
+    Pure function of ct - the token sets are frozensets owned by the norm / анализ caches."""
+    words = sorted(ct)
+    syn = tuple((c, g) for c in words if (g := _syn_groups(c)))
+    pref: dict[str, list[str]] = {}
+    for c in words:
+        if len(c) >= 4:
+            pref.setdefault(c[:4], []).append(c)
+    return syn, {k: tuple(v) for k, v in pref.items()}
+
+
+@lru_cache(maxsize=262144)
+def _detail_tok(t: str) -> bool:
+    """Material/spec qualifier or generic evidence-drop word (quarter weight in _score)."""
+    return bool(_NORM_MAT_OR_SPEC_RE.match(t) or t in _EVIDENCE_DROP)
+
+
 def _score(
     qt: frozenset[str],
     ct: frozenset[str],
@@ -1537,19 +1598,29 @@ def _score(
     # Register pairing between exact and stem: 'почистване' claims the
     # norm's 'изсичане' at near-exact weight - curated same-work synonyms,
     # a stronger signal than an inflection guess.
+    # perf Tier A4 (2026-11-23): c_rest is sorted ONCE and hits are removed from the sorted
+    # list in place (still sorted, so every next() sees the same order as re-sorting the
+    # shrunken set); per-token weights are computed once; the shared fsum terms are reused
+    # between wcand and wquery. Same floats, same order of additions - identical scores.
+    # perf (2026-11-23): the candidate side is indexed ONCE per token set (_ct_index, lru):
+    # its words in sorted order with their synonym groups, and a first-4-letters map
+    # (_stem_match needs 4 shared leading letters). Scans visit only words that can
+    # match, in the same sorted order, skipping words no longer in c_rest - so every
+    # next() picks exactly the word the full sorted scan picked.
+    syn_list, pref4 = _ct_index(ct)
     aliased: dict[str, str] = {}
     for t in sorted(q_rest):
         gs = _syn_groups(t)
         if not gs:
             continue
-        hit = next((c for c in c_rest if _syn_groups(c) & gs), None)
+        hit = next((c for c, cg in syn_list if cg & gs and c in c_rest), None)
         if hit is not None:
             aliased[t] = hit
             c_rest = c_rest - {hit}
     q_rest = q_rest - set(aliased)
     stemmed: dict[str, str] = {}
     for t in sorted(q_rest):
-        hit = next((c for c in c_rest if _stem_match(t, c)), None)
+        hit = next((c for c in pref4.get(t[:4], ()) if c in c_rest and _stem_match(t, c)), None)
         if hit is not None:
             stemmed[t] = hit
             c_rest = c_rest - {hit}
@@ -1558,7 +1629,7 @@ def _score(
     # 'осветителни'), at the same discounted weight.
     ctx_stem = frozenset(
         c for t in sorted(ctx - qt - ctx_shared)
-        for c in c_rest if _stem_match(t, c)
+        for c in pref4.get(t[:4], ()) if c in c_rest and _stem_match(t, c)
     )
     # Concept surfaces implied by compound phrasing ('парна баня' ->
     # влаг*/санитарн) corroborate at the same half weight as section
@@ -1578,28 +1649,36 @@ def _score(
     # брава', 'цвят по избор') or unmatched material/spec qualifiers on
     # either side are detail evidence, not the work act - at quarter weight
     # they inform tie-breaks without drowning out the shared work identity.
-    qw = lambda t: w(t) * (
-        0.25 if (t in qdown or (t in q_rest and (_NORM_MAT_OR_SPEC_RE.match(t) or t in _EVIDENCE_DROP))) else 1.0
-    )
+    qwm = {
+        t: w(t) * (
+            0.25 if (t in qdown or (t in q_rest and _detail_tok(t))) else 1.0
+        )
+        for t in qt
+    }
     cw = lambda t: w(t) * (
-        0.25 if (t in c_rest and (_NORM_MAT_OR_SPEC_RE.match(t) or t in _EVIDENCE_DROP)) else 1.0
+        0.25 if (t in c_rest and _detail_tok(t)) else 1.0
     )
+    # math.fsum: exactly-rounded, so the result no longer depends on set
+    # iteration order (F12 - near-ties flipped between process runs).
+    f_exact = math.fsum(qwm[t] for t in exact)
+    f_alias = math.fsum(_SYN_MATCH_WEIGHT * qwm[t] for t in aliased)
+    f_stem = math.fsum(_STEM_MATCH_WEIGHT * qwm[t] for t in stemmed)
     shared = (
-        sum(qw(t) for t in exact)
-        + sum(_SYN_MATCH_WEIGHT * qw(t) for t in aliased)
-        + sum(_STEM_MATCH_WEIGHT * qw(t) for t in stemmed)
-        + sum(0.5 * w(t) for t in ctx_shared | ctx_stem | concept_hits)
+        f_exact
+        + f_alias
+        + f_stem
+        + math.fsum(0.5 * w(t) for t in ctx_shared | ctx_stem | concept_hits)
     )
-    wcand = min(1.0, shared / max(sum(cw(t) for t in ct), 1e-6))
+    wcand = min(1.0, shared / max(math.fsum(cw(t) for t in ct), 1e-6))
     wquery = min(
         1.0,
         (
-            sum(qw(t) for t in exact)
-            + sum(_SYN_MATCH_WEIGHT * qw(t) for t in aliased)
-            + sum(_STEM_MATCH_WEIGHT * qw(t) for t in stemmed)
-            + sum(0.5 * w(t) for t in concept_hits)
+            f_exact
+            + f_alias
+            + f_stem
+            + math.fsum(0.5 * w(t) for t in concept_hits)
         )
-        / max(sum(qw(t) for t in qt), 1e-6),
+        / max(math.fsum(qwm[t] for t in qt), 1e-6),
     )
     return 0.6 * wcand + 0.4 * wquery
 
@@ -1807,17 +1886,19 @@ async def norm_candidates(
         # neighbours: 'улеи' is absent verbatim, but 'улей' IS book
         # vocabulary - its gram arm then counts coverage for the owner.
         orphan_owner: dict[str, str] = {}
-        for tok in qtoks:
-            await _breath.tick()
+        # sorted iteration (F12): orphan ownership must not follow set/hash order
+        for tok in sorted(qtoks):
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             if len(tok) >= 4 and tok not in _vocab_cache:
-                for nb in _vocab_neighbors(tok, _fold_map, _fold_sorted):
+                for nb in sorted(_vocab_neighbors(tok, _fold_map, _fold_sorted)):
                     if nb not in recall_toks:
                         recall_toks.add(nb)
                         orphan_owner[nb] = tok
         hits: set[str] = set()
         if recall_toks:
             grp_of: dict[str, str] = {t: t for t in qtoks}
-            for tok in qtoks:
+            for tok in sorted(qtoks):  # F12: a root shared by two words gets a fixed owner
                 for g in _syn_groups(tok):
                     for r in _NORM_SYN_GROUPS[g]:
                         grp_of.setdefault(r, tok)
@@ -1831,44 +1912,48 @@ async def norm_candidates(
                 # owner group, union at most the 2 rarest postings per group, and
                 # skip ultra-frequent generic verbs (df > 2500) unless needed.
                 by_grp_toks: dict[str, list[str]] = {}
-                for tok in recall_toks:
+                for tok in sorted(recall_toks):
                     if tok in _EVIDENCE_DROP:
                         continue
                     by_grp_toks.setdefault(grp_of.get(tok, tok), []).append(tok)
                 if not by_grp_toks:
-                    for tok in recall_toks:
+                    for tok in sorted(recall_toks):
                         by_grp_toks.setdefault(grp_of.get(tok, tok), []).append(tok)
 
                 j_groups: dict[str, set[str]] = {}
                 j_idf_sum: dict[str, float] = {}
                 for grp, gtoks in by_grp_toks.items():
-                    await _breath.tick()
+                    if _now() >= _breath.deadline:
+                        await _breath.tick()
                     w_grp = idf.get(grp, 4.0)
                     # Sort group tokens by posting size ascending (prefer specific matches)
+                    # (size, token) total order (F12): equal-size postings used to
+                    # tie in list order, so [:3] picked a different set per run.
                     gtoks_with_p = sorted(
                         (
-                            (len(p), p)
+                            (len(p), t, p)
                             for t in gtoks
                             if (p := _task_tok_postings.get(t)) and len(p) <= 3500
                         ),
-                        key=lambda x: x[0],
+                        key=lambda x: (x[0], x[1]),
                     )
                     if not gtoks_with_p:
                         # Fallback to prefix/neighbor lookup only when no direct token hit exists
                         for t in gtoks[:2]:
                             if len(t) >= 4:
-                                for vtok in _vocab_neighbors(t, _fold_map, _fold_sorted):
+                                for vtok in sorted(_vocab_neighbors(t, _fold_map, _fold_sorted)):
                                     if t in vtok or vtok.startswith(t[:4]):
                                         p_set = _task_tok_postings.get(vtok)
                                         if p_set and len(p_set) <= 2500:
-                                            gtoks_with_p.append((len(p_set), p_set))
+                                            gtoks_with_p.append((len(p_set), vtok, p_set))
                     grp_js: set[str] = set()
-                    for _, p_set in gtoks_with_p[:3]:
+                    for _, _t, p_set in gtoks_with_p[:3]:
                         grp_js |= p_set
                         if len(grp_js) >= 1200:
                             break
                     for j in grp_js:
-                        await _breath.tick()
+                        if _now() >= _breath.deadline:
+                            await _breath.tick()
                         gs = j_groups.get(j)
                         if gs is None:
                             j_groups[j] = {grp}
@@ -1954,7 +2039,8 @@ async def norm_candidates(
                 # can yield - a genexpr inside sorted() would hold the loop.
                 _scored_h: list[tuple[float, str]] = []
                 for h in target_headings:
-                    await _breath.tick()
+                    if _now() >= _breath.deadline:
+                        await _breath.tick()
                     _scored_h.append((_score(qt_h, h["toks"], idf, _idf_n), h["pref"]))
                 scored_h = sorted(_scored_h, key=lambda x: (-x[0], x[1]))
                 for sc, pref in scored_h[:_KOM_HEADING_TOP]:
@@ -2000,7 +2086,8 @@ async def norm_candidates(
     concept_fset = frozenset(concept)
     out = []
     for r in rows:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         ctoks = _task_ctoks_cache.get(r[0]) or frozenset((r[5] or "").split())
         s_full = _score(
             qtoks, ctoks, idf, _idf_n, qdown, ctx_toks, concept_fset
@@ -2070,7 +2157,8 @@ async def norm_candidates(
     q_dim_axes = _extract_dim_axes(description)
     if q_spec_line or q_specs:
         for c in out:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             conflicts = spec_conflicts(q_spec_line, c["name"]) if q_spec_line else []
             c["spec_conflicts"] = conflicts
             if conflicts:
@@ -2088,7 +2176,8 @@ async def norm_candidates(
     q_mats = frozenset(_cached_canonical_work(description).materials or ())
     if q_mats:
         for c in out:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             c_mats = frozenset(_cached_canonical_work(c["name"]).materials or ())
             # Same coverage law as the V2 gate: compound/cover materials
             # (керамогранит covers ceramic, вароцимент covers вар+цимент)
@@ -2101,7 +2190,8 @@ async def norm_candidates(
     qobj = qobj_early
     if qobj:
         for c in out:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             cobj = _cached_canonical_obj(c["name"])
             if cobj == qobj:
                 boosted = c["score"] * (1.0 + 0.8 * (1.0 - c["score"]))
@@ -2127,7 +2217,8 @@ async def norm_candidates(
                     c["score"] = c["score"] * 0.25
     if q_dim_axes:
         for c in out:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             r_delta = _range_bucket_delta(q_dim_axes, c["name"])
             if r_delta != 0.0:
                 c["score"] = min(0.99, max(0.01, c["score"] + r_delta))
@@ -2141,7 +2232,8 @@ async def norm_candidates(
     # - unanchored candidates keep their evidence and stay in the list.
     if books and books_only is None:
         for c in out:
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             # The anchor lifts candidates in the declared family; a norm
             # that names a different job does not ride it even when the
             # KCC misfiling put its book on the anchored list.
@@ -2167,7 +2259,8 @@ async def norm_candidates(
                 session, [c["jifwr"] for c in out], stems
             )
             for c in out:
-                await _breath.tick()
+                if _now() >= _breath.deadline:
+                    await _breath.tick()
                 c["supply_missing"] = c["jifwr"] not in covered
                 if c["supply_missing"]:
                     c["score"] = round(
@@ -2186,7 +2279,8 @@ async def norm_candidates(
         reverse=True,
     )
     for c in out:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         c["score"] = round(c["score"], 4)
     if books_only is None:
         out = [c for c in out if c["score"] >= _NORM_DISPLAY_FLOOR]
@@ -4431,40 +4525,65 @@ async def _prec_index(session: AsyncSession) -> dict[str, Any]:
     _prec_checked_at = now_mono
     if _prec_cache is not None and sig == _prec_cache.get("sig"):
         return _prec_cache
-    post: dict[str, set[str]] = {}
-    meta: dict[str, dict[str, Any]] = {}
-    compact_map: dict[str, set[str]] = {}
     try:
         rows = (
             await session.execute(
                 text(
                     "SELECT id, name, name_fold, unit, instance_count "
-                    "FROM oe_norm_precedent WHERE name IS NOT NULL"
+                    "FROM oe_norm_precedent WHERE name IS NOT NULL ORDER BY id"
                 )
             )
         ).mappings().all()
     except Exception:
-        rows = []
-    for r in rows:
-        pid = str(r["id"])
-        raw_name = r["name"] or ""
-        folded_str = r["name_fold"] or raw_name.lower()
-        # Fast word extraction directly from pre-folded column (0.2s for 33k rows vs 19.7s)
-        words = re.findall(r"[0-9a-zа-я]{3,}", folded_str)
-        name_toks = frozenset(words)
-        compact = "".join(re.findall(r"[0-9a-zа-я]+", folded_str))
-        if compact:
-            compact_map.setdefault(compact, set()).add(pid)
-        meta[pid] = {
-            "name": raw_name,
-            "unit": r["unit"],
-            "inst": r["instance_count"] or 1,
-            "name_toks": name_toks,
-            "tokens": name_toks,
-            "compact": compact,
-        }
-        for t in name_toks:
-            post.setdefault(t, set()).add(pid)
+        # Never cache a failed read (BUGHUNT F24, 2026-11-23): an empty index stored under
+        # the table's real fingerprint was served until the table changed - one DB hiccup
+        # silenced the анализ lane for hours. Keep the last good index, else retry next call.
+        logger.exception("анализ index read failed - keeping the previous index, not caching")
+        if _prec_cache is not None:
+            return _prec_cache
+        return {"post": {}, "meta": {}, "compact_map": {}, "fold": {}, "fold_sorted": [],
+                "post_keys": frozenset(), "uidf": {}, "un": 1, "pmatched_memo": {}, "sig": None}
+
+    def _build(rows_: Any) -> tuple[dict[str, set[str]], dict[str, dict[str, Any]], dict[str, set[str]]]:
+        # item 1 / F11 (2026-11-23): index tokens come from the query's own tokenizer -
+        # name_fold folds only Cyrillic, so the old lowercase-only regex dropped Latin spec
+        # tokens (PN10, DN80, PVC, LED) and index/query disagreed on deabbreviation/homoglyphs.
+        # Keys: ``compact`` = literal (lowercased, punctuation stripped; dedupe identity and the
+        # word-for-word tier); ``ncompact``/``nunit``/``ncore`` = the query normalizer on the
+        # full name / per-unit-tail-cut / guarded-core-cut name (equal-after-normalization tier).
+        # Normalized keys never serve as dedupe identity: the normalizer is lossy ('"i"' and
+        # '"Начало на ..."' both become 'надпис') and would collapse distinct names.
+        post_: dict[str, set[str]] = {}
+        meta_: dict[str, dict[str, Any]] = {}
+        cmap: dict[str, set[str]] = {}
+        for r in rows_:
+            pid = str(r["id"])
+            raw_name = r["name"] or ""
+            folded_str = (r["name_fold"] or raw_name).lower()
+            name_toks = frozenset(t for t in _tokens(raw_name) if len(t) >= _MIN_TOKEN_LEN)
+            compact = "".join(re.findall(r"[0-9a-zа-я]+", folded_str))
+            ncompact = _name_key(raw_name)
+            nunit = _name_key(_UNIT_TAIL_RE.sub("", raw_name))
+            ncore = _name_key(_UNIT_TAIL_RE.sub("", _core_cut(raw_name)))
+            for k in {compact, ncompact, nunit, ncore} - {""}:
+                cmap.setdefault(k, set()).add(pid)
+            meta_[pid] = {
+                "name": raw_name,
+                "unit": r["unit"],
+                "inst": r["instance_count"] or 1,
+                "name_toks": name_toks,
+                "tokens": name_toks,
+                "compact": compact,
+                "ncompact": ncompact,
+                "nunit": nunit,
+                "ncore": ncore,
+            }
+            for t in name_toks:
+                post_.setdefault(t, set()).add(pid)
+        return post_, meta_, cmap
+
+    # ~17s of pure Python on 57k rows - a worker thread keeps :7200 serving meanwhile.
+    post, meta, compact_map = await asyncio.to_thread(_build, rows)
     fold: dict[str, set[str]] = {}
     for t in post:
         fold.setdefault(_fold_yi(t), set()).add(t)
@@ -4515,6 +4634,10 @@ async def precedent_suggestions(
         "",
         _fold_corrupt_chars(normalize_text(deabbreviate(_KCC_TAIL_CUT_RE.sub("", description or "")))),
     )
+    # Exact-name keys mirroring the index (item 1 / F11): literal, per-unit-tail-cut, guarded core.
+    q_raw = "".join(re.findall(r"[0-9a-zа-я]+", (description or "").lower()))
+    q_unit = _name_key(_UNIT_TAIL_RE.sub("", description or ""))
+    q_gcore = _name_key(_UNIT_TAIL_RE.sub("", _core_cut(description or "")))
     ctx_toks = frozenset()
     if context:
         ctx_toks = frozenset(
@@ -4556,13 +4679,19 @@ async def precedent_suggestions(
     word_hits = []
     _breath = _LoopBreath()
     for w in search_words:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         pm = _pmatched(w)
         if pm:
             word_hits.append((w, set().union(*(post[t] for t in pm))))
-    word_hits.sort(key=lambda wh: len(wh[1]))
+    # Total order (F12): equal-df words used to tie in set/hash order, so the
+    # anchor-word cutoff admitted a different pool on every process run.
+    word_hits.sort(key=lambda wh: (len(wh[1]), wh[0]))
     surv: set[str] = set()
     # Direct exact/spaceless PDF hits always enter survival pool first
+    for _k in (q_raw, q_unit, q_gcore):
+        if _k and _k in compact_map:
+            surv |= compact_map[_k]
     if q_compact and q_compact in compact_map:
         surv |= compact_map[q_compact]
     if q_core_compact and q_core_compact in compact_map:
@@ -4579,9 +4708,11 @@ async def precedent_suggestions(
 
     seen_nm: dict[str, str] = {}
     for pid in surv:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         key = meta[pid].get("compact") or _fold_yi(" ".join(sorted(meta[pid]["name_toks"])))
-        if key not in seen_nm or meta[pid]["inst"] > meta[seen_nm[key]]["inst"]:
+        # equal instance counts: lowest id wins (F12 - was set-iteration order)
+        if key not in seen_nm or (meta[pid]["inst"], seen_nm[key]) > (meta[seen_nm[key]]["inst"], pid):
             seen_nm[key] = pid
     surv = set(seen_nm.values())
 
@@ -4591,7 +4722,8 @@ async def precedent_suggestions(
         await _token_idf(session)
         udf: dict[str, int] = dict(_df_cache)
         for t, ids in post.items():
-            await _breath.tick()
+            if _now() >= _breath.deadline:
+                await _breath.tick()
             udf[t] = udf.get(t, 0) + len(ids)
         un = _idf_n + len(meta)
         uidf = {t: math.log1p(un / d) for t, d in udf.items()}
@@ -4601,10 +4733,22 @@ async def precedent_suggestions(
     stems = _composite_line_stems(description) if composite else frozenset()
 
     scored: list[tuple[float, str]] = []
+    # 2 = word-for-word name, 1 = equal after normalization, 0 = vocabulary score only
+    exact_tier: dict[str, int] = {}
     for pid in surv:
-        await _breath.tick()
-        p_compact = meta[pid].get("compact") or ""
-        if q_compact and p_compact and (p_compact == q_compact or p_compact == q_core_compact):
+        if _now() >= _breath.deadline:
+            await _breath.tick()
+        m_ = meta[pid]
+        if q_raw and m_.get("compact") == q_raw:
+            exact_tier[pid] = 2
+            scored.append((1.0, pid))
+            continue
+        if q_compact and (
+            m_.get("ncompact") in (q_compact, q_core_compact)
+            or (q_unit and m_.get("nunit") == q_unit)
+            or (q_gcore and m_.get("ncore") == q_gcore)
+        ):
+            exact_tier[pid] = 1
             scored.append((1.0, pid))
             continue
         ct = meta[pid]["tokens"]
@@ -4618,7 +4762,9 @@ async def precedent_suggestions(
         scored.append((min(s, 0.99), pid))
     if not scored:
         return []
-    scored.sort(key=lambda x: (-x[0], x[1]))
+    # tier inside equal scores: many rows can tie at 1.0 and the top-N cut must keep the
+    # word-for-word one (item 1 / F11)
+    scored.sort(key=lambda x: (-x[0], -exact_tier.get(x[1], 0), x[1]))
     top = scored[: limit * 2]
 
     rows = (
@@ -4636,7 +4782,8 @@ async def precedent_suggestions(
     by_id = {str(r["id"]): dict(r) for r in rows}
     out: list[dict[str, Any]] = []
     for s, pid in top:
-        await _breath.tick()
+        if _now() >= _breath.deadline:
+            await _breath.tick()
         rec = by_id.get(pid)
         if rec is None:
             continue
@@ -4650,6 +4797,7 @@ async def precedent_suggestions(
         elif p["unit_compatible"] and s >= 0.65:
             p["score"] = round(min(0.99, max(s, 0.78 + 0.20 * s)), 4)
         p["recalled"] = True
+        p["exact_tier"] = exact_tier.get(pid, 0)
         p["spec_conflicts"] = (
             spec_conflicts(description, p["name"]) if q_specs else []
         )
@@ -4661,8 +4809,10 @@ async def precedent_suggestions(
             and not _prec_covers_object(rec, stems)
         )
         out.append(p)
+    # Operator decision 2026-11-23: an exact-name analysis ranks above recipe completeness -
+    # an incomplete one still shows capped at 0.65, so the gap stays visible.
     out.sort(
-        key=lambda p: (p["unit_compatible"], p["recipe_complete"], p["score"]),
+        key=lambda p: (p["unit_compatible"], p["exact_tier"], p["recipe_complete"], p["score"]),
         reverse=True,
     )
     return out[:limit]

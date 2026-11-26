@@ -323,6 +323,35 @@ async def reject_revoked_session(
         )
 
 
+async def hydrate_account_claims(session: AsyncSession, user: "User", payload: dict[str, Any]) -> None:
+    """Overwrite the account claims in ``payload`` with database truth.
+
+    Phase 2 of the 2026-11-26 audit: ``tenant_id`` names the caller's account
+    and ``is_platform_admin`` their cross-account power. Both are
+    re-hydrated here on every request, exactly as ``role`` / ``permissions``
+    are, so a forged, stale or pre-phase token has no say. A user with no
+    membership yet (a row older than the v69 backfill on an install that
+    never ran alembic) has the claim REMOVED, so ``resolve_tenant_id`` falls
+    back to ``sub`` as it did before this phase - never widened, never
+    pointed at an account the user is not in.
+    """
+    from app.modules.accounts.service import account_id_for_user
+
+    account_id = await account_id_for_user(session, user.id)
+    if account_id is None:
+        payload.pop("tenant_id", None)
+    else:
+        payload["tenant_id"] = str(account_id)
+        # Phase 4: warm the per-process settings cache so the synchronous
+        # brand / letterhead / appearance readers inside this request (PDF
+        # and XLSX exports included) see the account's values. One SELECT
+        # per account per TTL, never per request.
+        from app.modules.accounts.settings import prime_account_settings
+
+        await prime_account_settings(session, account_id)
+    payload["is_platform_admin"] = bool(getattr(user, "is_platform_admin", False))
+
+
 async def get_current_user_payload(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     settings: SettingsDep,
@@ -377,6 +406,7 @@ async def get_current_user_payload(
 
                 reject_token_issued_before_password_change(iat, user.password_changed_at)
                 await reject_revoked_session(session, payload.get("sid"), user.id)
+                await hydrate_account_claims(session, user, payload)
         except HTTPException:
             raise
         except Exception:
@@ -499,11 +529,15 @@ async def get_optional_user_payload(
         return None
     try:
         payload = decode_access_token(token, settings)
-        await verify_user_exists_and_active(
+        user = await verify_user_exists_and_active(
             payload["sub"],
             issued_at=payload.get("iat"),
             session_id=payload.get("sid"),
         )
+        # Same re-hydration as the mandatory door: this payload feeds
+        # ``CurrentTenantId`` and the RLS context, so it must carry DB truth.
+        async with auth_session_factory() as session:
+            await hydrate_account_claims(session, user, payload)
         return payload
     except HTTPException:
         return None
@@ -1168,6 +1202,28 @@ async def audit_context_dep(
 
 
 AuditContextDep = Annotated[None, Depends(audit_context_dep)]
+
+
+# ── Account scope request context (audit phase 3) ───────────────────────────
+
+
+async def scope_request_context(
+    payload: OptionalUserPayload = None,
+) -> AsyncGenerator[None, None]:
+    """Bind the caller's account + platform-admin flag for the whole request.
+
+    Read by the ORM filter / stamp listeners in ``app.modules.accounts.scope``
+    and by the pricing predicates. Built from the DB-hydrated payload, never
+    from the raw token. Mounted as a global dependency beside
+    ``rls_request_context``; cleared when the request ends.
+    """
+    from app.modules.accounts import scope as _scope
+
+    token = _scope.bind_request_scope(_scope.scope_from_payload(payload))
+    try:
+        yield
+    finally:
+        _scope.reset_request_scope(token)
 
 
 # ── Row-level-security request context ──────────────────────────────────────

@@ -43,7 +43,7 @@
  * constants and `ConfidenceBadge`'s `score` prop is not used.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -2716,10 +2716,18 @@ export function CostMatchPanel() {
       }),
   });
 
+  // The verify poll stops when the panel unmounts (hunt 2026-11-23: it polled every 3 s for up
+  // to 90 min after the user left). The job itself keeps running on the server.
+  const verifyAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => verifyAbortRef.current?.abort(), []);
   const verifyMutation = useMutation({
     mutationFn: async () => {
+      verifyAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      verifyAbortRef.current = ctrl;
       const job = await startWebVerifyJob(runId as string, verifyScope);
       return pollWebVerifyJob(runId as string, job.job_id, {
+        signal: ctrl.signal,
         onProgress: (state) => {
           if (state.lines_total) {
             setVerifyProgress({ done: state.lines_done ?? 0, total: state.lines_total });
@@ -2740,12 +2748,14 @@ export function CostMatchPanel() {
         }),
       });
     },
-    onError: (err) =>
+    onError: (err) => {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       addToast({
         type: 'error',
         title: t('cost_match.verify_failed', { defaultValue: 'AI verify did not finish' }),
         message: getErrorMessage(err),
-      }),
+      });
+    },
     onSettled: () => setVerifyProgress(null),
   });
 

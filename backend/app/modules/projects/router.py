@@ -932,9 +932,21 @@ async def dashboard_cards(
 
             # Stream positions with their currency metadata so each total can
             # be converted into its project's base currency before summing.
+            # Only the three currency keys ``_position_currency`` reads travel (hunt 2026-11-23:
+            # the full metadata column - 133 MB over the base - was decoded per card load;
+            # worst 411 s in the log). Absent keys stay absent, so the resolved code is identical.
+            from sqlalchemy import JSON as _JSON
+            from sqlalchemy import literal_column as _lit
+
+            _currency_meta = _lit(
+                "jsonb_strip_nulls(jsonb_build_object('currency', metadata->'currency', "
+                "'position_currency', metadata->'position_currency', "
+                "'project_currency', metadata->'project_currency'))",
+                type_=_JSON,
+            ).label("metadata_")
             pos_rows = (
                 await session.execute(
-                    select(Position.boq_id, Position.total, Position.metadata_).where(Position.boq_id.in_(all_boq_ids))
+                    select(Position.boq_id, Position.total, _currency_meta).where(Position.boq_id.in_(all_boq_ids))
                 )
             ).all()
             for boq_id, total, metadata in pos_rows:

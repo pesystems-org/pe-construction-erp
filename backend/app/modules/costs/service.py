@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,9 +40,9 @@ async def _safe_publish(name: str, data: dict, source_module: str = "") -> None:
         _logger_ev.debug("Event publish skipped: %s", name)
 
 
+from app.modules.costs.corpus_gate import arm_corpus_write
 from app.modules.costs.models import CostCatalog, CostItem
 from app.modules.costs.region_currency import REGION_CURRENCY
-from app.modules.costs.corpus_gate import arm_corpus_write
 from app.modules.costs.repository import CostItemRepository
 from app.modules.costs.schemas import (
     CostCatalogCreate,
@@ -1503,6 +1503,15 @@ class CostCatalogService:
             return catalog
         if owner_id is not None and catalog.created_by == owner_id:
             return catalog
+        # Audit phase 3: a catalog is the ACCOUNT's, not the creator's alone -
+        # "confirmed for the account" means every member reads it. The ORM
+        # scope filter already hides other accounts' catalogs; this admits the
+        # caller's own account's catalogs created by a colleague.
+        from app.modules.accounts.scope import TENANT_COLUMN, current_account_id
+
+        _acc = current_account_id()
+        if _acc is not None and getattr(catalog, TENANT_COLUMN, None) == _acc:
+            return catalog
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Cost catalog not found",
@@ -1550,9 +1559,18 @@ class CostCatalogService:
             # Non-admins see their own catalogs plus system-owned shared
             # resources (created_by IS NULL — e.g. the shared KCC evidence
             # corpus). A missing owner id sees only the shared rows.
-            stmt = stmt.where(
-                or_(CostCatalog.created_by == owner_id, CostCatalog.created_by.is_(None))
-            )
+            # Audit phase 3: plus every catalog of the caller's ACCOUNT - a
+            # colleague's catalog and the account's "Потвърдени цени" are the
+            # firm's, not the creator's. Other accounts' catalogs never reach
+            # here: the ORM scope filter removes them before this clause.
+            from app.modules.accounts.scope import TENANT_COLUMN, current_account_id
+
+            _clauses = [CostCatalog.created_by == owner_id, CostCatalog.created_by.is_(None)]
+            _acc = current_account_id()
+            _tenant_col = getattr(CostCatalog, TENANT_COLUMN, None)
+            if _acc is not None and _tenant_col is not None:
+                _clauses.append(_tenant_col == _acc)
+            stmt = stmt.where(or_(*_clauses))
         result = await self.session.execute(stmt)
         return [(catalog, int(count)) for catalog, count in result.all()]
 

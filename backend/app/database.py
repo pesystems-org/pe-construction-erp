@@ -426,6 +426,30 @@ try:
 except Exception as _rls_exc:  # noqa: BLE001
     logging.getLogger(__name__).warning("RLS tenant listener not registered: %r", _rls_exc)
 
+# Register the account-membership guarantee on the same sync Session class: a
+# new User flushed through ANY session gets its account in the same flush
+# (security audit 2026-11-26, phase 2). Unlike the RLS listener this must not
+# be silently skipped - a user without an account is the state it exists to
+# prevent - so a registration failure is logged at ERROR, not WARNING.
+try:
+    from sqlalchemy.orm import Session as _SyncSessionForAccounts
+
+    from app.modules.accounts.service import install_membership_guarantee as _install_membership_guarantee
+
+    _install_membership_guarantee(_SyncSessionForAccounts)
+except Exception as _acc_exc:  # noqa: BLE001
+    logging.getLogger(__name__).error("account membership guarantee not registered: %r", _acc_exc)
+
+# Account scope read filter + write stamp (audit phase 3). Inert outside a
+# request (no scope bound) and for platform admins; otherwise every ORM SELECT
+# on a class carrying ``tenant_id`` is narrowed and every new row is stamped.
+try:
+    from app.modules.accounts.scope import install_scope_listeners as _install_scope_listeners
+
+    _install_scope_listeners(_SyncSessionForAccounts, Base)
+except Exception as _scope_exc:  # noqa: BLE001
+    logging.getLogger(__name__).error("account scope listeners not registered: %r", _scope_exc)
+
 # Register the read-only-demo write tripwire on the Engine class, next to the
 # slow-query listeners above and for the same reason: it has to cover every
 # engine in the process, not just the one built here. It is a no-op until

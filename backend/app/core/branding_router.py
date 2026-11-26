@@ -51,15 +51,17 @@ import asyncio
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.app_branding import (
+    DEFAULT_BRANDING,
     MAX_COMPANY_NAME,
     read_branding,
     reset_branding,
     write_branding,
 )
+from app.core.app_branding import sanitise as sanitise_branding
 from app.core.pdf_appearance import (
     DEFAULT_APPEARANCE,
     DOCUMENT_TYPES,
@@ -72,20 +74,40 @@ from app.core.pdf_appearance import (
     PAGE_SIZES,
     USER_PAPER,
     DocumentType,
+    make_record,
     read_appearance,
     read_overrides,
     reset_appearance,
     reset_override,
     resolve_appearance,
     sanitise_override,
+    sanitise_overrides,
     write_appearance,
     write_override,
 )
-from app.dependencies import RequireRole, get_current_user_payload
+from app.core.pdf_appearance import sanitise as sanitise_appearance
+from app.dependencies import RequireRole, SessionDep, get_current_user_payload
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["branding"])
+
+# Audit phase 4: every write below goes to the caller's ACCOUNT (the row every
+# member of that firm reads) unless ``?scope=platform`` asks for the install
+# default, which only a platform admin may change. ``resolve_write_target``
+# returns the account id, or None for the file.
+ScopeParam = Annotated[str | None, Query(description="'platform' = edit the install default (platform admin only)")]
+
+
+async def _write_account_or_file(session, scope: str | None, key: str, value: Any | None, file_write, file_reset):
+    """Write ``value`` for ``key`` where the request says, and return what is now read."""
+    from app.modules.accounts.settings import resolve_write_target, write_account_setting
+
+    target = resolve_write_target(scope)
+    if target is None:
+        return file_reset() if value is None else file_write(value)
+    await write_account_setting(session, target, key, value)
+    return None
 
 
 class BrandingResponse(BaseModel):
@@ -135,9 +157,20 @@ async def get_branding() -> BrandingResponse:
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def put_branding(body: BrandingUpdate) -> BrandingResponse:
-    """Admin: set the workspace brand so it persists for every browser and user."""
-    return BrandingResponse(**write_branding(body.model_dump()))
+async def put_branding(body: BrandingUpdate, session: SessionDep = None, scope: ScopeParam = None) -> BrandingResponse:
+    """Admin: set the brand - the account's (default) or, for a platform admin, the install's."""
+    from app.modules.accounts.settings import SETTING_BRANDING
+
+    clean = sanitise_branding(body.model_dump())
+    await _write_account_or_file(
+        session,
+        scope,
+        SETTING_BRANDING,
+        None if clean == DEFAULT_BRANDING else clean,
+        write_branding,
+        reset_branding,
+    )
+    return BrandingResponse(**read_branding())
 
 
 @router.delete(
@@ -151,9 +184,12 @@ async def put_branding(body: BrandingUpdate) -> BrandingResponse:
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def delete_branding() -> BrandingResponse:
-    """Admin: clear the custom brand and revert to the default."""
-    return BrandingResponse(**reset_branding())
+async def delete_branding(session: SessionDep = None, scope: ScopeParam = None) -> BrandingResponse:
+    """Admin: clear the account's brand (falls back to the platform default), or the install's."""
+    from app.modules.accounts.settings import SETTING_BRANDING
+
+    await _write_account_or_file(session, scope, SETTING_BRANDING, None, write_branding, reset_branding)
+    return BrandingResponse(**read_branding())
 
 
 # -- Document appearance ------------------------------------------------------
@@ -302,6 +338,24 @@ async def get_document_appearance_sample() -> Response:
     )
 
 
+async def _store_appearance_record(session, scope: str | None, workspace: dict[str, Any], overrides: dict) -> None:
+    """Persist ``(workspace, overrides)`` to the account row or the file (audit phase 4)."""
+    from app.modules.accounts.settings import SETTING_PDF_APPEARANCE, resolve_write_target, write_account_setting
+
+    target = resolve_write_target(scope)
+    if target is None:
+        # File path: the existing writers keep their merge semantics.
+        write_appearance(workspace)
+        for doc_type in list(read_overrides()):
+            if doc_type not in overrides:
+                reset_override(doc_type)
+        for doc_type, override in overrides.items():
+            write_override(doc_type, override)
+        return
+    record = make_record(workspace, overrides)
+    await write_account_setting(session, target, SETTING_PDF_APPEARANCE, record or None)
+
+
 @router.put(
     "/document-appearance/",
     response_model=DocumentAppearanceResponse,
@@ -313,7 +367,9 @@ async def get_document_appearance_sample() -> Response:
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def put_document_appearance(body: DocumentAppearanceUpdate) -> DocumentAppearanceResponse:
+async def put_document_appearance(
+    body: DocumentAppearanceUpdate, session: SessionDep = None, scope: ScopeParam = None
+) -> DocumentAppearanceResponse:
     """Admin: set how exports look. Merged over what is stored, then sanitised.
 
     Merging rather than replacing is what lets the form save one field at a
@@ -323,7 +379,8 @@ async def put_document_appearance(body: DocumentAppearanceUpdate) -> DocumentApp
     current = read_appearance()
     patch = {key: value for key, value in body.model_dump().items() if value is not None}
     current.update(patch)
-    return DocumentAppearanceResponse(**write_appearance(current))
+    await _store_appearance_record(session, scope, sanitise_appearance(current), read_overrides())
+    return DocumentAppearanceResponse(**read_appearance())
 
 
 @router.delete(
@@ -337,12 +394,17 @@ async def put_document_appearance(body: DocumentAppearanceUpdate) -> DocumentApp
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def delete_document_appearance() -> DocumentAppearanceResponse:
+async def delete_document_appearance(session: SessionDep = None, scope: ScopeParam = None) -> DocumentAppearanceResponse:
     """Admin: clear the custom look and go back to the platform default.
 
     Per-type overrides are kept; each is cleared on its own endpoint below.
     """
-    return DocumentAppearanceResponse(**reset_appearance())
+    from app.modules.accounts.settings import resolve_write_target
+
+    if resolve_write_target(scope) is None:
+        return DocumentAppearanceResponse(**reset_appearance())
+    await _store_appearance_record(session, scope, dict(DEFAULT_APPEARANCE), read_overrides())
+    return DocumentAppearanceResponse(**read_appearance())
 
 
 # -- Per-document-type overrides ------------------------------------------------
@@ -502,12 +564,20 @@ async def list_document_types() -> list[DocumentTypeResponse]:
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def put_document_type_override(doc_type: str, body: DocumentTypeOverrideUpdate) -> DocumentTypeResponse:
+async def put_document_type_override(
+    doc_type: str, body: DocumentTypeOverrideUpdate, session: SessionDep = None, scope: ScopeParam = None
+) -> DocumentTypeResponse:
     """Admin: replace one type's override. An empty body clears it, as DELETE does."""
     kind = _configurable_type(doc_type)
     submitted = {key: value for key, value in body.model_dump().items() if value is not None}
     _refuse_an_unusable_override(kind, submitted)
-    write_override(kind.key, submitted)
+    overrides = read_overrides()
+    clean = sanitise_override(kind.key, submitted)
+    if clean:
+        overrides[kind.key] = clean
+    else:
+        overrides.pop(kind.key, None)
+    await _store_appearance_record(session, scope, read_appearance(), sanitise_overrides(overrides))
     return _document_type_response(kind)
 
 
@@ -522,10 +592,14 @@ async def put_document_type_override(doc_type: str, body: DocumentTypeOverrideUp
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def delete_document_type_override(doc_type: str) -> DocumentTypeResponse:
+async def delete_document_type_override(
+    doc_type: str, session: SessionDep = None, scope: ScopeParam = None
+) -> DocumentTypeResponse:
     """Admin: drop one type's override, so it follows the workspace look again."""
     kind = _configurable_type(doc_type)
-    reset_override(kind.key)
+    overrides = read_overrides()
+    overrides.pop(kind.key, None)
+    await _store_appearance_record(session, scope, read_appearance(), overrides)
     return _document_type_response(kind)
 
 

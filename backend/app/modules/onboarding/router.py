@@ -35,7 +35,7 @@ from sqlalchemy import select
 
 from app.core.job_run import JobRun
 from app.core.job_runner import submit_job
-from app.dependencies import CurrentUserId, SessionDep
+from app.dependencies import CurrentUserId, CurrentUserPayload, SessionDep
 from app.modules.onboarding.handlers import KIND_INSTALL_DEMO, KIND_LOAD_CWICR
 from app.modules.onboarding.schemas import (
     JobState,
@@ -169,7 +169,9 @@ async def _sample_still_there(session: SessionDep, row: JobRun) -> bool:
 
 
 @router.post("/provision", response_model=ProvisionResponse)
-async def provision(body: ProvisionRequest, user_id: CurrentUserId, session: SessionDep) -> ProvisionResponse:
+async def provision(
+    body: ProvisionRequest, user_id: CurrentUserId, payload: CurrentUserPayload, session: SessionDep
+) -> ProvisionResponse:
     """Kick off the heavy first-run work as background jobs and return their ids.
 
     Idempotent per user and item while a job is running or has succeeded:
@@ -177,6 +179,14 @@ async def provision(body: ProvisionRequest, user_id: CurrentUserId, session: Ses
     importing twice. After a failure it starts a new attempt.
     """
     jobs: list[JobState] = []
+
+    if body.region and (payload or {}).get("role") != "admin":
+        # A regional base load mints thousands of rows into the SHARED corpus - admin-only
+        # (BUGHUNT F14, operator decision 2026-11-23). Same rule as /costs/load-cwicr.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Loading a regional price base into the shared corpus is admin-only.",
+        )
 
     if body.region:
         key = await _attempt_key(

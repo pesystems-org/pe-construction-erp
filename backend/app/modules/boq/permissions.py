@@ -31,3 +31,12 @@ def register_boq_permissions() -> None:
             "boq.import": Role.EDITOR,
         },
     )
+    # The GLOBAL norm catalog (oe_norm_task / oe_norm_resrec / oe_norm_res - shared by every
+    # project) is not covered by the project-ownership net above, so its mutations must not
+    # ride boq.update (= VIEWER). Admin-only (BUGHUNT F18, operator decision 2026-11-23).
+    permission_registry.register_module_permissions(
+        "norms",
+        {
+            "norms.admin": Role.ADMIN,
+        },
+    )

@@ -32,8 +32,10 @@ def _row(ref: str, text: str, unit: str, rate: str, bidder: str | None) -> Corpu
         ref=ref,
         sig=sign(text, unit),
         rate=Decimal(rate),
+        # ``catalog_id`` is part of the row-meta schema since audit phase 3
+        # (a shared market row carries None); a pickle without it is stale.
         meta={"unit": unit, "text": text, "item_id": ref, "currency": "EUR",
-              "source": "won_or_filed_tender", "bidder": bidder},
+              "source": "won_or_filed_tender", "bidder": bidder, "catalog_id": None},
     )
 
 

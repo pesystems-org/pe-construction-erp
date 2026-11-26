@@ -440,3 +440,31 @@ def test_book_median_object_location_subset_arbitrates_first():
     q_plain = sign('Демонтаж на стари сифони', 'бр.')
     _m3, _r3, _s3, _d3, _g3, arb3 = book_median(voters, q_plain, q_unit='бр.')
     assert arb3 is None
+
+
+def test_gerund_process_noun_does_not_steal_the_object():
+    """A Bulgarian gerund names the *method*, not the billable object:
+    "(бетониране или анкериране)" is how the bench gets fixed, not what is
+    bought. The purchasable head noun must win the object slot; the gerund
+    still feeds the operation set where the verb table says so."""
+    bench = parse_work(
+        'Доставка и монтаж на пейка с облегалка, с основа от бетон '
+        '(бетониране или анкериране)')
+    assert bench.object == 'street_furniture'
+    # Анкериране = процес на закрепване към основата (operator domain
+    # definition) - it contributes no separate billable op here.
+    assert 'install' in bench.operations
+
+    painted = parse_work(
+        'Ремонт и боядисване на пейка и пергола')
+    assert painted.object == 'street_furniture'
+
+    # Fallback preserved: a line whose ONLY candidate is a process noun
+    # still signs that process - nothing better exists to demote to.
+    anchor_only = parse_work('Анкериране на стълбове към основата')
+    assert anchor_only.object == 'fastener'
+
+    # Controls: real objects and real process-lines are untouched.
+    assert parse_work('Боядисване на стена с латексова боя').object == 'paint'
+    assert parse_work('Полагане на армировка').object == 'reinforcement'
+    assert parse_work('Демонтаж на пейки').object == 'street_furniture'

@@ -22,7 +22,6 @@ import os
 from decimal import Decimal, InvalidOperation
 
 _log = logging.getLogger(__name__)
-from functools import lru_cache
 from pathlib import Path
 
 from app.modules.cost_match.bidders import bidder_census, resolve_bidder
@@ -31,7 +30,8 @@ from app.modules.cost_match.match import ProposalCard, match_line
 from app.modules.cost_match.sign import Signature, sign
 
 _BGN_CODES = {"BGN", "BG"}
-_BGN_FOLD = Decimal("1.3") / Decimal("1.95583")  # explicit euro-adoption uplift
+from app.modules.costs.currency import LEGACY_BGN_TO_EUR as _BGN_FOLD  # noqa: E402 - one BGN rule (F25)
+
 _INDEX_CACHE_ENV = "OE_V2_INDEX_CACHE"
 _DEFAULT_CACHE = (
     Path(__file__).resolve().parents[3] / "scripts" / "_v2_index_cache.pkl"
@@ -42,6 +42,7 @@ _DEFAULT_CACHE = (
 # without the provenance fields its company is resolved from.
 _ROW_COLUMNS = (
     "id, code, description, unit, rate, currency, source, "
+    "catalog_id::text AS catalog_id, "
     "metadata->'source_record' AS source_record, "
     "metadata->>'origin_ref' AS origin_ref, "
     "metadata->>'origin_note' AS origin_note"
@@ -50,7 +51,10 @@ _ROW_COLUMNS = (
 # Meta keys a staged row must carry to be seated. The tuple is part of the
 # cache's validity stamp: seating a new fact on rows re-bakes the cache
 # instead of leaving a pickle that looks fresh and lacks it.
-_REQUIRED_META = ("source", "text", "bidder")
+# ``catalog_id`` (audit phase 3): a row from an account's own catalog must be
+# told apart from a shared market row at vote time. Part of the index stamp,
+# so a pickle baked without it is stale and re-bakes.
+_REQUIRED_META = ("source", "text", "bidder", "catalog_id")
 
 
 class ForeignCacheError(RuntimeError):
@@ -131,13 +135,22 @@ def register(ref, text: str, unit, rate, meta=None) -> None:
     global _census
     m.setdefault("text", text)
     m.setdefault("bidder", None)
+    m.setdefault("catalog_id", None)
     _index().add(CorpusRow(ref=ref, sig=sign(text, unit), rate=rate, meta=m))
     _census = None
 
 
-def propose(text: str, unit=None, chapter=None, bidder=None) -> ProposalCard:
-    """The v2 proposal for one bill line; ``bidder`` pins it to one company."""
-    return match_line(text, unit, _index(), chapter, bidder)
+def propose(text: str, unit=None, chapter=None, bidder=None, allowed_catalogs=None) -> ProposalCard:
+    """The v2 proposal for one bill line; ``bidder`` pins it to one company.
+
+    ``allowed_catalogs`` (frozenset of catalog ids as str, or ``None`` for no
+    restriction) keeps other accounts' confirmed prices out of this line's
+    cell: shared market rows (no catalog) always count, catalog rows only when
+    the catalog belongs to the caller's account.
+    """
+    from app.modules.accounts.scope import voter_allowed_for
+
+    return match_line(text, unit, _index(), chapter, bidder, voter_filter=voter_allowed_for(allowed_catalogs))
 
 
 def reset() -> None:
@@ -211,6 +224,7 @@ def _row_to_corpus_row(r) -> CorpusRow:
             "item_id": str(r["id"]),
             "currency": r["currency"],
             "source": r["source"],
+            "catalog_id": (r.get("catalog_id") or None) if hasattr(r, "get") else None,
             "bidder": resolve_bidder({
                 "source_record": r.get("source_record"),
                 "origin_ref": r.get("origin_ref"),

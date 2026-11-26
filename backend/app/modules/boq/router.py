@@ -10323,7 +10323,7 @@ async def search_norm_resources(
 @router.put(
     "/norm-resources/{kod}/{group_id}",
     summary="Edit a shared resource card (name/unit/price)",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def update_norm_resource(
@@ -10385,7 +10385,7 @@ async def get_norm(
 @router.post(
     "/norms/",
     summary="Author a new norm inside an existing book (auto-шифър)",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def create_norm_endpoint(
@@ -10420,7 +10420,7 @@ async def create_norm_endpoint(
 @router.put(
     "/norms/{jifwr}",
     summary="Edit a norm's name/unit/recipe (library rows mark edited)",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def update_norm_endpoint(
@@ -10455,7 +10455,7 @@ async def update_norm_endpoint(
 @router.delete(
     "/norms/{jifwr}",
     summary="Delete an operator-authored norm (library norms refuse)",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def delete_norm_endpoint(
@@ -10661,18 +10661,23 @@ async def apply_position_norm_analysis(
             )
             if fresh is not None:
                 if fresh["jifwr"] != prec["resolved_jifwr"]:
-                    await session.execute(
-                        _sql(
-                            "UPDATE oe_norm_precedent "
-                            "SET resolved_jifwr = :j, resolve_score = :s, "
-                            "updated_at = now() WHERE id = :p"
-                        ),
-                        {
-                            "j": fresh["jifwr"],
-                            "s": str(fresh["score"]),
-                            "p": str(data.precedent_id),
-                        },
-                    )
+                    # Library "heal" = operator-INTENDED shared write (BUGHUNT F17, 2026-11-23):
+                    # armed for exactly this statement under the v68 norm-library gate.
+                    from app.modules.costs.corpus_gate import corpus_write_armed
+
+                    async with corpus_write_armed(session):
+                        await session.execute(
+                            _sql(
+                                "UPDATE oe_norm_precedent "
+                                "SET resolved_jifwr = :j, resolve_score = :s, "
+                                "updated_at = now() WHERE id = :p"
+                            ),
+                            {
+                                "j": fresh["jifwr"],
+                                "s": str(fresh["score"]),
+                                "p": str(data.precedent_id),
+                            },
+                        )
                 anchor = fresh["jifwr"]
             elif prec["resolved_jifwr"]:
                 stored_norm = await gaudi_analysis.norm_by_jifwr(
@@ -11804,9 +11809,6 @@ async def auto_apply_norm_analysis(
     threshold stay in the operator's review queue - the batch never
     guesses.
     """
-    from app.modules.norm_expansion import gaudi_analysis
-    from sqlalchemy import text as _sql
-
     if not data.confirm:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -11816,13 +11818,33 @@ async def auto_apply_norm_analysis(
             },
         )
     await _verify_boq_owner(session, boq_id, user_id, payload)
+    # One bulk writer per bill (Batch A W3): a match, a bulk confirm or a second Авто-нормирай on
+    # this bill gets 409 instead of racing these writes.
+    from app.modules.boq import bulk_lock
+
+    async with bulk_lock.hold(boq_id, "auto_norm"):
+        return await _auto_apply_chunk(boq_id, data, user_id, payload, session, service)
+
+
+async def _auto_apply_chunk(
+    boq_id: uuid.UUID,
+    data: NormAutoApplyRequest,
+    user_id: Any,
+    payload: Any,
+    session: Any,
+    service: BOQService,
+) -> dict[str, Any]:
+    """One chunk of Авто-нормирай (up to ``data.limit`` un-normed lines). The caller has checked
+    ``confirm``, the bill owner and holds the bill's bulk lock."""
+    from app.modules.norm_expansion import gaudi_analysis
+    from sqlalchemy import text as _sql
 
     positions = (
         await session.execute(
             _sql(
                 "SELECT id, parent_id, ordinal, description, unit, unit_rate, "
                 "quantity, metadata FROM oe_boq_position "
-                "WHERE boq_id = :b ORDER BY sort_order"
+                "WHERE boq_id = :b ORDER BY sort_order, id"
             ),
             {"b": str(boq_id)},
         )
@@ -11857,10 +11879,10 @@ async def auto_apply_norm_analysis(
     queue = [
         p for p in leaf_positions if not _is_normed(dict(p["metadata"] or {}))
     ]
-    # Keep the batch function active even when all lines already have a norm:
-    # if no un-normed lines remain, re-run across all leaf positions not yet in processed_ids.
-    if not queue and leaf_positions:
-        queue = leaf_positions
+    # Only un-normed lines are ever queued (Batch A W1, 2026-11-24). A fallback used to queue
+    # every leaf line once no un-normed line was left outside processed_ids; the UI loop keeps
+    # calling until remaining = 0, so every run re-applied ALL previously normed lines - operator
+    # choices included - after finishing the un-normed ones. A fully normed bill is now a no-op.
     remaining = len(queue)
 
     applied = 0
@@ -11951,7 +11973,7 @@ async def auto_apply_norm_analysis(
                     if cached_dec is not None:
                         best_norm, best_prec, cands = cached_dec
                     else:
-                        sig_key = _ndc.decision_key(desc, unit, section_context)
+                        sig_key = _ndc.decision_key(desc, unit, section_context, data.min_score)
                         cache_hit = await _ndc.lookup(
                             lane_session, sig_key, data.min_score
                         )
@@ -12198,6 +12220,14 @@ async def auto_apply_norm_analysis(
                         pending_store,
                     )
         except Exception as exc:  # one bad line must never kill the batch
+            # ...nor the lane: a DB-level error leaves this lane's session in a failed
+            # transaction, and every later line on the lane would then be skipped as
+            # error:PendingRollbackError (hunt 2026-11-23). The lane worker commits each
+            # applied line (F30 fix), so rolling back here only discards this line's state.
+            try:
+                await lane_session.rollback()
+            except Exception:  # noqa: BLE001 - recovery must not raise
+                pass
             return (
                 "skipped",
                 {
@@ -12231,10 +12261,41 @@ async def auto_apply_norm_analysis(
             pass
 
     async def _worker() -> None:
+        # One line = one transaction (BUGHUNT F30 root cause, 2026-11-24). Lane sessions come from
+        # async_session_factory(), and neither apply_position_norm_analysis nor update_position
+        # commits - only the request session is committed by get_session(). Lane work used to
+        # persist only when a later in-house line on the same lane committed, so each lane's tail
+        # was rolled back at close: 121-148 "applied" lines lost per run, a different set each run.
         async with async_session_factory() as lane_session:
             lane_service = BOQService(lane_session)
             for i, pos in cursor:
-                indexed[i] = await _process_position(pos, lane_session, lane_service)
+                res = await _process_position(pos, lane_session, lane_service)
+                if res[0] == "applied":
+                    try:
+                        await lane_session.commit()
+                    except Exception as exc:  # noqa: BLE001 - a failed commit is a skip, never a 500
+                        try:
+                            await lane_session.rollback()
+                        except Exception:  # noqa: BLE001 - recovery must not raise
+                            pass
+                        res = (
+                            "skipped",
+                            {
+                                "position_id": str(pos["id"]),
+                                "ordinal": pos["ordinal"],
+                                "reason": f"error:commit_{type(exc).__name__}",
+                            },
+                            False,
+                            None,
+                        )
+                else:
+                    # A skip may have flushed partial state before it gave up; drop it so the
+                    # next line starts on a clean transaction.
+                    try:
+                        await lane_session.rollback()
+                    except Exception:  # noqa: BLE001 - recovery must not raise
+                        pass
+                indexed[i] = res
 
     await asyncio.gather(
         *(_worker() for _ in range(min(_LANES, len(work)))),
@@ -12279,7 +12340,10 @@ async def auto_apply_norm_analysis(
             precedent_id=ps["precedent_id"],
             score=ps["score"],
             name=ps["name"],
+            flush=False,
         )
+    if pending_stores:
+        await _ndc.flush_async()
     remaining = len(queue) - applied - len(skipped)
 
     return {
@@ -12294,6 +12358,213 @@ async def auto_apply_norm_analysis(
         "remaining": max(0, remaining),
         "norm_db_written": False,
     }
+
+
+# ── Авто-нормирай as a background job (Batch A W4, 2026-11-24) ─────────────────────────────────
+#
+# The dialog used to drive 500-line chunks as synchronous requests of 82-195 s each, and a page
+# refresh lost the run. The job loops the same ``_auto_apply_chunk`` server-side, holds the bill's
+# bulk lock for the whole run, and keeps an in-memory progress handle the dialog polls and
+# re-attaches to. Every applied line is committed as it lands (A0), so the work itself is durable;
+# only the handle dies with the process.
+_AUTO_NORM_JOBS: dict[uuid.UUID, dict[str, Any]] = {}
+_ACTIVE_AUTO_NORM: dict[uuid.UUID, uuid.UUID] = {}
+_AUTO_NORM_TASKS: set[asyncio.Task[Any]] = set()
+_AUTO_NORM_TTL_S = 6 * 3600
+_AUTO_NORM_CHUNK = 200
+
+
+def _auto_norm_view(job: dict[str, Any], items_from: int = 0) -> dict[str, Any]:
+    items = job["items"]
+    start = max(0, min(int(items_from or 0), len(items)))
+    return {
+        "job_id": str(job["job_id"]),
+        "boq_id": str(job["boq_id"]),
+        "status": job["status"],
+        "started_at": job["started_at"].isoformat(),
+        "finished_at": job["finished_at"].isoformat() if job["finished_at"] else None,
+        "applied": job["applied"],
+        "scaled_to_kcc": job["scaled_to_kcc"],
+        "skipped": job["skipped"],
+        "processed": job["processed"],
+        "remaining": job["remaining"],
+        "candidates": job["candidates"],
+        "items_total": len(items),
+        "items_from": start,
+        "items": items[start:],
+        "error": job["error"],
+        "cancel_requested": job["cancel"],
+    }
+
+
+def _auto_norm_prune() -> None:
+    now = datetime.now(UTC)
+    for jid in [
+        j
+        for j, job in _AUTO_NORM_JOBS.items()
+        if job["status"] != "running" and (now - job["started_at"]).total_seconds() > _AUTO_NORM_TTL_S
+    ]:
+        _AUTO_NORM_JOBS.pop(jid, None)
+
+
+async def _run_auto_norm_job(job: dict[str, Any], data: NormAutoApplyRequest, user_id: Any, payload: Any) -> None:
+    from app.database import async_session_factory
+    from app.modules.boq import bulk_lock
+
+    seen: list[str] = []
+    try:
+        while not job["cancel"]:
+            chunk = data.model_copy(update={"processed_ids": list(seen), "limit": _AUTO_NORM_CHUNK})
+            async with async_session_factory() as s:
+                out = await _auto_apply_chunk(job["boq_id"], chunk, user_id, payload, s, BOQService(s))
+                await s.commit()
+            seen += out.get("processed_ids") or [x["position_id"] for x in out["skipped"]]
+            job["applied"] += out["applied"]
+            job["scaled_to_kcc"] += out["scaled_to_kcc"]
+            job["skipped"] += len(out["skipped"])
+            job["processed"] += out["processed"]
+            job["remaining"] = out["remaining"]
+            if job["candidates"] is None:
+                job["candidates"] = out["candidates"]
+            job["items"].extend(out.get("applied_items") or [])
+            if out["processed"] == 0 or out["remaining"] <= 0:
+                break
+        job["status"] = "cancelled" if job["cancel"] else "done"
+    except Exception as exc:  # noqa: BLE001 - the job handle is where it lands
+        logger.exception("auto-norm job %s failed: %s", job["job_id"], exc)
+        job["status"] = "failed"
+        job["error"] = f"{type(exc).__name__}: {exc}"[:500]
+    finally:
+        if job["status"] == "running":
+            job["status"] = "failed"
+            job["error"] = "job interrupted"
+        job["finished_at"] = datetime.now(UTC)
+        if _ACTIVE_AUTO_NORM.get(job["boq_id"]) == job["job_id"]:
+            _ACTIVE_AUTO_NORM.pop(job["boq_id"], None)
+        bulk_lock.release(job["boq_id"], job["lock_token"])
+
+
+@router.post(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/jobs",
+    summary="Авто-нормирай КСС as a background job (start, or return the running one)",
+    dependencies=[Depends(RequirePermission("boq.update"))],
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=None,
+)
+async def start_auto_norm_job(
+    boq_id: uuid.UUID,
+    data: NormAutoApplyRequest,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+) -> dict[str, Any]:
+    if not data.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "detail": "confirm is required - a batch norm apply must never ride on implicit intent",
+                "confirm_required": True,
+            },
+        )
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    _auto_norm_prune()
+    active = _ACTIVE_AUTO_NORM.get(boq_id)
+    if active is not None and (job := _AUTO_NORM_JOBS.get(active)) is not None:
+        return _auto_norm_view(job)
+    from app.modules.boq import bulk_lock
+
+    try:
+        token = bulk_lock.acquire(boq_id, "auto_norm")
+    except bulk_lock.BillBusy as exc:
+        raise bulk_lock.busy_http(exc) from None
+    job = {
+        "job_id": uuid.uuid4(),
+        "boq_id": boq_id,
+        "status": "running",
+        "started_at": datetime.now(UTC),
+        "finished_at": None,
+        "applied": 0,
+        "scaled_to_kcc": 0,
+        "skipped": 0,
+        "processed": 0,
+        "remaining": None,
+        "candidates": None,
+        "items": [],
+        "error": None,
+        "cancel": False,
+        "lock_token": token,
+    }
+    _AUTO_NORM_JOBS[job["job_id"]] = job
+    _ACTIVE_AUTO_NORM[boq_id] = job["job_id"]
+    task = asyncio.create_task(_run_auto_norm_job(job, data, user_id, payload))
+    _AUTO_NORM_TASKS.add(task)
+    task.add_done_callback(_AUTO_NORM_TASKS.discard)
+    return _auto_norm_view(job)
+
+
+@router.get(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/active",
+    summary="The running Авто-нормирай job for this bill, if any (re-attach after a refresh)",
+    response_model=None,
+)
+async def get_active_auto_norm_job(
+    boq_id: uuid.UUID,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+    items_from: int = 0,
+) -> dict[str, Any]:
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    jid = _ACTIVE_AUTO_NORM.get(boq_id)
+    job = _AUTO_NORM_JOBS.get(jid) if jid is not None else None
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No active Авто-нормирай job")
+    return _auto_norm_view(job, items_from)
+
+
+@router.get(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/{job_id}",
+    summary="Poll one Авто-нормирай job (items_from = applied items already received)",
+    response_model=None,
+)
+async def get_auto_norm_job(
+    boq_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+    items_from: int = 0,
+) -> dict[str, Any]:
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    job = _AUTO_NORM_JOBS.get(job_id)
+    if job is None or job["boq_id"] != boq_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Авто-нормирай job not found (finished long ago or the app restarted)",
+        )
+    return _auto_norm_view(job, items_from)
+
+
+@router.post(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/{job_id}/cancel",
+    summary="Stop an Авто-нормирай job after its current chunk (applied lines stay applied)",
+    dependencies=[Depends(RequirePermission("boq.update"))],
+    response_model=None,
+)
+async def cancel_auto_norm_job(
+    boq_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+) -> dict[str, Any]:
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    job = _AUTO_NORM_JOBS.get(job_id)
+    if job is None or job["boq_id"] != boq_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Авто-нормирай job not found")
+    if job["status"] == "running":
+        job["cancel"] = True
+    return _auto_norm_view(job)
 
 
 @router.post(
@@ -12569,7 +12840,7 @@ async def browse_norm_catalog_api(
 @router.post(
     "/norm-catalog/tasks/",
     summary="Create or upsert a norm in oe_norm_task and its recipe in oe_norm_resrec",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def create_or_update_norm_catalog_task(
@@ -12579,6 +12850,12 @@ async def create_or_update_norm_catalog_task(
     """Add or update a norm in oe_norm_task + oe_norm_resrec and trigger zero-restart hot reload."""
     from sqlalchemy import text as _sql
     from app.modules.norm_expansion.gaudi_analysis import hot_reload_norm_caches
+
+    # Global norm-catalog write: admin-only (norms.admin) and armed under the v68 gate
+    # (BUGHUNT F16/F18, 2026-11-23); the route commits below, which ends the arm.
+    from app.modules.costs.corpus_gate import arm_corpus_write
+
+    await arm_corpus_write(session)
 
     jifwr = str((data or {}).get("jifwr") or "").strip()
     name = str((data or {}).get("name") or "").strip()
@@ -12653,7 +12930,7 @@ async def create_or_update_norm_catalog_task(
 @router.delete(
     "/norm-catalog/tasks/{jifwr}/",
     summary="Delete a norm from oe_norm_task and oe_norm_resrec",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def delete_norm_catalog_task(
@@ -12662,6 +12939,12 @@ async def delete_norm_catalog_task(
 ) -> dict[str, Any]:
     from sqlalchemy import text as _sql
     from app.modules.norm_expansion.gaudi_analysis import hot_reload_norm_caches
+
+    # Global norm-catalog write: admin-only (norms.admin) and armed under the v68 gate
+    # (BUGHUNT F16/F18, 2026-11-23); the route commits below, which ends the arm.
+    from app.modules.costs.corpus_gate import arm_corpus_write
+
+    await arm_corpus_write(session)
 
     j = jifwr.strip()
     await session.execute(_sql("DELETE FROM oe_norm_resrec WHERE jifwr = :j"), {"j": j})
@@ -12674,7 +12957,7 @@ async def delete_norm_catalog_task(
 @router.post(
     "/norm-catalog/books/{book_id}/adjust/",
     summary="Apply global percentage adjustment to Labor (group_id=0) and/or Mechanization (group_id=2) across an entire norm book",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def adjust_norm_book_labor_and_machinery(
@@ -12685,6 +12968,12 @@ async def adjust_norm_book_labor_and_machinery(
     """Scale labor (group_id=0) and/or machinery (group_id=2) norm quantities across all norms in book_id (or all books if book_id == 0)."""
     from sqlalchemy import text as _sql
     from app.modules.norm_expansion.gaudi_analysis import hot_reload_norm_caches
+
+    # Global norm-catalog write: admin-only (norms.admin) and armed under the v68 gate
+    # (BUGHUNT F16/F18, 2026-11-23); the route commits below, which ends the arm.
+    from app.modules.costs.corpus_gate import arm_corpus_write
+
+    await arm_corpus_write(session)
 
     labor_pct = float((data or {}).get("labor_delta_pct") or 0.0)
     mach_pct = float((data or {}).get("machinery_delta_pct") or 0.0)
@@ -12923,7 +13212,7 @@ async def edit_position_norm_draft(
 @router.post(
     "/positions/{position_id}/norm-draft/confirm",
     summary="Mint the reviewed draft as origin='synthesized' and apply it",
-    dependencies=[Depends(RequirePermission("boq.update"))],
+    dependencies=[Depends(RequirePermission("norms.admin"))],
     response_model=None,
 )
 async def confirm_position_norm_draft(

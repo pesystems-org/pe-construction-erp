@@ -288,8 +288,17 @@ class UserService:
         name as the old, so the row that refuses one refuses the other.
         """
         sid = await self._open_session(user) if sid is None else await self._extend_session(sid, user)
+        # Phase 2 (audit 2026-11-26): the access token names the caller's
+        # account. ``ensure_membership`` is the runtime self-heal for a row
+        # that predates the v69 backfill, so every login yields the claim.
+        # The claim is advisory - every door re-hydrates it from the DB.
+        from app.modules.accounts.service import ensure_membership
+
+        account_id = await ensure_membership(self.session, user)
         return TokenResponse(
-            access_token=create_access_token(user, self.settings, sid=sid),
+            access_token=create_access_token(
+                user, self.settings, sid=sid, extra_claims={"tenant_id": str(account_id)}
+            ),
             refresh_token=create_refresh_token(user, self.settings, sid=sid),
             expires_in=self.settings.jwt_expire_minutes * 60,
         )

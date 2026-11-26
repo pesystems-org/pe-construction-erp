@@ -11,6 +11,7 @@ This module is auto-imported by the module loader when the ``oe_boq``
 module is loaded (see ``module_loader._load_module`` → ``events.py``).
 """
 
+import asyncio
 import logging
 import uuid
 
@@ -29,6 +30,18 @@ from app.modules.boq.models import BOQ, BOQActivityLog, Position
 from app.modules.boq.vector_adapter import boq_position_adapter
 
 logger = logging.getLogger(__name__)
+
+_ACTIVITY_WRITERS = 4
+_activity_sem: "asyncio.Semaphore | None" = None
+
+
+def _activity_gate() -> "asyncio.Semaphore":
+    """Process-wide cap on concurrent activity-log sessions (created on first use, inside the
+    running loop)."""
+    global _activity_sem
+    if _activity_sem is None:
+        _activity_sem = asyncio.Semaphore(_ACTIVITY_WRITERS)
+    return _activity_sem
 
 # Dedicated rate limiter so a transient embedding-service outage doesn't
 # flood the log - one line per (operation, error-type) per 60 s, with a
@@ -195,9 +208,13 @@ async def _log_boq_activity(event: Event) -> None:
     async def _write(row: dict) -> None:
         # A fresh instance per attempt: an ORM object that has been through a
         # failed commit is not reusable in a second session.
-        async with async_session_factory() as session:
-            session.add(BOQActivityLog(**row))
-            await session.commit()
+        # At most _ACTIVITY_WRITERS sessions at once (hunt 2026-11-23): every event spawned its
+        # own session, and an import burst exhausted the pool (37 "QueuePool limit ... reached",
+        # 17 activity rows lost). Rows still all land - they queue instead of failing.
+        async with _activity_gate():
+            async with async_session_factory() as session:
+                session.add(BOQActivityLog(**row))
+                await session.commit()
 
     for row in _split_per_boq(event.name, data, fields):
         try:

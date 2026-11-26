@@ -133,6 +133,7 @@ _MIGRATION_ENV_TAG: str = "37efb59ad47d364e"
 # Core models (not in modules/)
 from app.core import audit as _audit_core  # noqa: F401, E402
 from app.database import Base  # noqa: E402
+from app.modules.accounts import models as _accounts  # noqa: F401, E402
 from app.modules.ai import models as _ai  # noqa: F401, E402
 from app.modules.assemblies import models as _asm  # noqa: F401, E402
 from app.modules.bim_hub import models as _bim_hub  # noqa: F401, E402

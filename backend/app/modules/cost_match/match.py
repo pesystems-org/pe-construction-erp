@@ -12,9 +12,8 @@ import re
 from dataclasses import dataclass, field
 
 from app.modules.cost_match.bidders import bidder_key
-from app.modules.cost_match.gate import gate
 from app.modules.cost_match.index import CorpusRow, SignatureIndex, pricing_voters, voters_in
-from app.modules.cost_match.matcher import canonical_tokens, normalize_text
+from app.modules.cost_match.matcher import normalize_text
 from app.modules.cost_match.price import book_median
 from app.modules.cost_match.sign import Signature, sign
 from app.modules.cost_match.vocab.synonyms_bg import synonyms_for
@@ -85,16 +84,22 @@ def match_line(
     index: SignatureIndex,
     chapter: str | None = None,
     bidder: str | None = None,
+    voter_filter=None,
 ) -> ProposalCard:
     """``text`` -> proposal card. Unresolved stays unresolved.
 
     ``bidder`` pins the line to one company: only that company's own tender
     offers may vote. A company that never priced the work leaves the line
     unresolved - the market's price is not the company's price.
+
+    ``voter_filter`` (audit phase 3) narrows WHO may be recalled at all,
+    before voting, pinning or alternatives: a row another account confirmed
+    into its own catalog must not vote on this account's line nor appear as
+    an alternative. Shared market rows always pass. ``None`` = no filter.
     """
     q_sig = sign(text, unit, chapter)
     return _match_sig(q_sig, text, unit, index, "primary", allow_retry=True,
-                      bidder=bidder_key(bidder) or None)
+                      bidder=bidder_key(bidder) or None, voter_filter=voter_filter)
 
 
 def _match_sig(
@@ -105,8 +110,11 @@ def _match_sig(
     provenance: str,
     allow_retry: bool,
     bidder: str | None = None,
+    voter_filter=None,
 ) -> ProposalCard:
     rows = index.recall(q_sig)
+    if voter_filter is not None:
+        rows = [r for r in rows if voter_filter(r)]
     voters = voters_in(q_sig, rows)
     # The pin narrows WHO may vote, never what the work is: the gate has
     # already decided identity, the pin keeps that company's own offers.
@@ -135,6 +143,8 @@ def _match_sig(
                     continue
                 retry_sig = sign(retry_text, unit, q_sig.chapter)
                 retry_rows = index.recall(retry_sig)
+                if voter_filter is not None:
+                    retry_rows = [r for r in retry_rows if voter_filter(r)]
                 retry_voters = voters_in(retry_sig, retry_rows)
                 if bidder:
                     retry_voters = _pinned(retry_voters, bidder)
@@ -152,7 +162,7 @@ def _match_sig(
     if not voters:
         alts = tuple(
             r for _s, r in sorted(
-                ((_score(q_sig, r), r) for r in rows), key=lambda t: -t[0]
+                ((_score(q_sig, r), r) for r in rows), key=lambda t: (-t[0],) + _tie_key(t[1])
             )[:5]
         )
         return ProposalCard(
@@ -176,6 +186,15 @@ def _match_sig(
                  ) else ()) + pin_reason)
 
 
+def _tie_key(r: CorpusRow) -> tuple[str, str, str]:
+    """Fixed tie-break after the relevance score (BUGHUNT F26, 2026-11-24): equal scores used to
+    keep the recall order, which shifts with hash seeds and index build paths - 4 of 600 probe
+    lines showed a different alternatives tail between two runs, and equal-price twins flipped the
+    shown suggested code. Code, then item id, then rate make the order a pure function of the rows."""
+    meta = r.meta or {}
+    return (str(r.ref or ""), str(meta.get("item_id") or ""), "" if r.rate is None else str(r.rate))
+
+
 def _card(
     q_sig: Signature,
     voters: list[CorpusRow],
@@ -189,7 +208,7 @@ def _card(
     # scored card and the median's representative voter must surface the
     # closest same-work evidence first. Ordering only - the gate already
     # admitted every row; ``book_median`` sorts its own pool regardless.
-    voters = sorted(voters, key=lambda r: -_score(q_sig, r))
+    voters = sorted(voters, key=lambda r: (-_score(q_sig, r),) + _tie_key(r))
     voting = pricing_voters(voters, q_text)
     median, refs, _seed, diverged, disagreeing, arbitrated = book_median(voting, q_sig, q_unit=q_unit)
     reasons = tuple(reasons)

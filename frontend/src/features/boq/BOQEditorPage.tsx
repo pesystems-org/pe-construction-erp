@@ -1,6 +1,6 @@
 // DDC-CWICR-OE: DataDrivenConstruction · OpenConstructionERP
 // Copyright (c) 2026 Artem Boiko / DataDrivenConstruction
-import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useMemo, useRef, useEffect, useDeferredValue } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
@@ -83,7 +83,6 @@ import { SensitivityChart } from './SensitivityChart';
 import { CostRiskPanel } from './CostRiskPanel';
 import { MarkupPanel } from './MarkupPanel';
 import BOQGrid from './BOQGrid';
-import { generateBOQPdf } from './pdfReport';
 import type { BOQGridHandle } from './BOQGrid';
 import { allResourcesExpanded, type ResourceExpansionState } from './resourceExpansion';
 import { BatchActionBar } from './BatchActionBar';
@@ -93,6 +92,8 @@ import { ImportPreviewDialog } from './ImportPreviewDialog';
 import { BOQFilterBar, type BoqFilterKind } from './BOQFilterBar';
 import { BOQOutline } from './BOQOutline';
 import type { TenderPackageRef } from './api';
+import type { NormAutoJob, NormAutoApplyItem } from './api';
+import { pollSleep } from '@/features/cost-match/api';
 import { boqGuide } from './boqGuide';
 import { isTextEntryElement, resolveBoqShortcut } from './boqShortcuts';
 // evaluateFormula used in BOQGrid, not directly here
@@ -1374,8 +1375,12 @@ export function BOQEditorPage() {
 
   /* ── Search + quick QA filters (grid view only) ────────────────────── */
   const [boqSearch, setBoqSearch] = useState('');
+  // The input stays instant; the whole-bill filter (and the grid rowData rebuild behind it)
+  // runs on the deferred value, so typing in a 3,000-row bill no longer re-filters per
+  // keystroke (hunt 2026-11-23). Same final result.
+  const deferredBoqSearch = useDeferredValue(boqSearch);
   const [boqFilter, setBoqFilter] = useState<BoqFilterKind>('all');
-  const filterActive = boqSearch.trim() !== '' || boqFilter !== 'all';
+  const filterActive = deferredBoqSearch.trim() !== '' || boqFilter !== 'all';
 
   const totalLeafCount = useMemo(
     () => (boq?.positions ?? []).filter((p) => !isSection(p)).length,
@@ -1402,7 +1407,7 @@ export function BOQEditorPage() {
   const { filteredGridPositions, filterKeepIds } = useMemo(() => {
     const all = boq?.positions ?? [];
     if (!filterActive) return { filteredGridPositions: all, filterKeepIds: new Set<string>() };
-    const q = boqSearch.trim().toLowerCase();
+    const q = deferredBoqSearch.trim().toLowerCase();
     const byId = new Map(all.map((p) => [p.id, p]));
     const childrenByParent = new Map<string | null, Position[]>();
     for (const p of all) {
@@ -1483,7 +1488,7 @@ export function BOQEditorPage() {
       }
     }
     return { filteredGridPositions: all.filter((p) => keep.has(p.id)), filterKeepIds: keep };
-  }, [boq?.positions, boqFilter, boqSearch, filterActive]);
+  }, [boq?.positions, boqFilter, deferredBoqSearch, filterActive]);
 
   const filteredLeafCount = useMemo(
     () => filteredGridPositions.filter((p) => !isSection(p)).length,
@@ -3250,8 +3255,10 @@ export function BOQEditorPage() {
     contingencyPct: number;
     budgetCap: number;
     topUpAmount: number;
-    durationDays: number;
-    badWeatherPct: number;
+    // null = automatic: the tender's stated term, else computed from the work (legal review
+    // 2026-11-17: no statutory term or weather reserve - never a static default).
+    durationDays: number | null;
+    badWeatherPct: number | null;
     includeItrStaff: boolean;
     outputDir: string;
     intel: import('./api').EopTenderIntelligenceResponse | null;
@@ -3270,8 +3277,8 @@ export function BOQEditorPage() {
     contingencyPct: 0,
     budgetCap: 0,
     topUpAmount: 0,
-    durationDays: 119,
-    badWeatherPct: 5,
+    durationDays: null,
+    badWeatherPct: null,
     includeItrStaff: true,
     outputDir: '',
     intel: null,
@@ -3322,8 +3329,8 @@ export function BOQEditorPage() {
         contingency_pct: eopModal.contingencyPct,
         budget_cap_no_vat: eopModal.budgetCap > 0 ? eopModal.budgetCap : null,
         top_up_amount: eopModal.topUpAmount,
-        duration_days: eopModal.durationDays,
-        bad_weather_pct: eopModal.badWeatherPct,
+        duration_days: eopModal.durationDays ?? null,
+        bad_weather_pct: eopModal.badWeatherPct ?? null,
         include_itr_staff: eopModal.includeItrStaff,
         output_dir: eopModal.outputDir.trim() || null,
       });
@@ -3416,10 +3423,45 @@ export function BOQEditorPage() {
     return out;
   }, [boq?.positions]);
 
-  const runAutoNorm = useCallback(async () => {
+  // Batch A W4: the run is a server-side job. The dialog starts it (or re-attaches to the one
+  // already running for this bill - e.g. after a refresh), polls it with the abortable,
+  // visibility-aware sleep, and can stop it after the current chunk. Each applied line is
+  // committed on the server as it lands, so closing the page never loses finished work.
+  const autoNormAbort = useRef<AbortController | null>(null);
+  const autoNormJobId = useRef<string | null>(null);
+  useEffect(() => () => autoNormAbort.current?.abort(), []);
+
+  const followAutoNormJob = useCallback(
+    async (boqId: string, jobId: string): Promise<NormAutoJob> => {
+      autoNormAbort.current?.abort();
+      const ctrl = new AbortController();
+      autoNormAbort.current = ctrl;
+      autoNormJobId.current = jobId;
+      const items: NormAutoApplyItem[] = [];
+      for (;;) {
+        const job = await boqApi.getAutoNormJob(boqId, jobId, items.length, ctrl.signal);
+        items.push(...job.items);
+        setAutoNorm((s) => ({
+          ...s,
+          applied: job.applied,
+          scaled: job.scaled_to_kcc,
+          skipped: job.skipped,
+          processed: job.processed,
+          remaining: job.remaining,
+          items: [...items],
+        }));
+        if (job.status !== 'running') return job;
+        await pollSleep(1500, ctrl.signal);
+      }
+    },
+    [],
+  );
+
+  const runAutoNorm = useCallback(async (attachJobId?: string) => {
     if (!boq) return;
     setAutoNorm((s) => ({
       ...s,
+      open: true,
       running: true,
       error: null,
       done: false,
@@ -3429,54 +3471,23 @@ export function BOQEditorPage() {
       processed: 0,
       items: [],
     }));
-    const seen: string[] = [];
-    const collectedItems: {
-      position_id: string;
-      ordinal: string;
-      description: string;
-      jifwr: string;
-      norm_name: string;
-      score?: number;
-      scaled_to_kcc?: boolean;
-    }[] = [];
-    let applied = 0;
-    let scaled = 0;
-    let skippedN = 0;
-    let processed = 0;
-    let remaining = 1;
     try {
-      while (remaining > 0) {
-        const out = await boqApi.autoApplyNormAnalysis(boq.id, {
-          confirm: true,
-          scale_confirm: autoNorm.armScale,
-          min_score: 0.8,
-          limit: 500,
-          processed_ids: seen,
-        });
-        seen.push(
-          ...(out.processed_ids?.length
-            ? out.processed_ids
-            : out.skipped.map((s) => s.position_id)),
-        );
-        if (out.applied_items?.length) {
-          collectedItems.push(...out.applied_items);
-        }
-        applied += out.applied;
-        scaled += out.scaled_to_kcc;
-        skippedN += out.skipped.length;
-        processed += out.processed;
-        remaining = out.remaining;
-        setAutoNorm((s) => ({
-          ...s,
-          applied,
-          scaled,
-          skipped: skippedN,
-          processed,
-          remaining,
-          items: [...collectedItems],
-        }));
-        if (out.processed === 0) break;
+      const jobId =
+        attachJobId ??
+        (
+          await boqApi.startAutoNormJob(boq.id, {
+            confirm: true,
+            scale_confirm: autoNorm.armScale,
+            min_score: 0.8,
+            limit: 500,
+          })
+        ).job_id;
+      const job = await followAutoNormJob(boq.id, jobId);
+      autoNormJobId.current = null;
+      if (job.status === 'failed') {
+        throw new Error(job.error || 'Авто-нормирай failed');
       }
+      const applied = job.applied;
       setAutoNorm((s) => ({ ...s, running: false, done: true, remaining: 0 }));
       queryClient.invalidateQueries({ queryKey: ['boq'] });
       // Hidden-evidence guard: the batch just stamped resource decompositions,
@@ -3511,13 +3522,51 @@ export function BOQEditorPage() {
         }, { duration: 30000 });
       }
     } catch (e) {
+      // The page closed or another follow took over - nothing to report here.
+      if (e instanceof DOMException && e.name === 'AbortError') return;
+      autoNormJobId.current = null;
       setAutoNorm((s) => ({
         ...s,
         running: false,
         error: getErrorMessage(e),
       }));
     }
-  }, [boq, autoNorm.armScale, queryClient, resourceSplitMode, addToast, t]);
+  }, [boq, autoNorm.armScale, queryClient, resourceSplitMode, addToast, t, followAutoNormJob]);
+
+  const stopAutoNorm = useCallback(async () => {
+    const jobId = autoNormJobId.current;
+    if (!boq || !jobId) return;
+    try {
+      await boqApi.cancelAutoNormJob(boq.id, jobId);
+    } catch (e) {
+      setAutoNorm((s) => ({ ...s, error: getErrorMessage(e) }));
+    }
+  }, [boq]);
+
+  // Re-attach after a refresh / on return to the bill: a job still running on the server
+  // reopens the dialog with its live progress instead of looking like nothing happened.
+  const boqIdForAutoNorm = boq?.id;
+  useEffect(() => {
+    if (!boqIdForAutoNorm) return;
+    let gone = false;
+    // Promise.resolve().then: a failure of any kind (even a synchronous throw) stays a rejected
+    // promise - a re-attach check must never be able to break the editor's render.
+    Promise.resolve()
+      .then(() => boqApi.getActiveAutoNormJob(boqIdForAutoNorm))
+      .then((job) => {
+        if (!gone && job.status === 'running' && autoNormJobId.current === null) {
+          void runAutoNorm(job.job_id);
+        }
+      })
+      .catch(() => {
+        /* 404 = nothing running - the normal case */
+      });
+    return () => {
+      gone = true;
+    };
+    // runAutoNorm changes identity with its deps; re-attach is decided once per bill.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boqIdForAutoNorm]);
 
   // Top-level sections inside the current selection. Empty means the tender
   // dialog packages the whole BOQ (the backend treats [] as every section).
@@ -3646,6 +3695,9 @@ export function BOQEditorPage() {
             percentage: m.percentage,
             amount: m.amount,
           }));
+          // Loaded on demand (hunt 2026-11-23): the jsPDF stack (~180 KB gz) no longer rides
+          // along with every BOQ editor open.
+          const { generateBOQPdf } = await import('./pdfReport');
           generateBOQPdf({
             boqTitle: boq?.name ?? 'BOQ',
             projectName: project?.name,
@@ -7026,7 +7078,7 @@ export function BOQEditorPage() {
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={runAutoNorm}
+                    onClick={() => void runAutoNorm()}
                   >
                     <CheckCircle size={14} className="mr-1" />
                     {t('boq.auto_norm_confirm', { defaultValue: 'Потвърди и стартирай' })}
@@ -7050,6 +7102,17 @@ export function BOQEditorPage() {
                     s: autoNorm.scaled,
                     k: autoNorm.skipped,
                   })}
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="text-xs text-content-tertiary">
+                    {t('boq.auto_norm_server_job', {
+                      defaultValue:
+                        'Работи на сървъра - може да затворите страницата; приложените редове се записват веднага.',
+                    })}
+                  </span>
+                  <Button variant="secondary" size="sm" onClick={() => void stopAutoNorm()}>
+                    {t('boq.auto_norm_stop', { defaultValue: 'Спри' })}
+                  </Button>
                 </div>
               </div>
             )}
@@ -7097,7 +7160,7 @@ export function BOQEditorPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={runAutoNorm}
+                    onClick={() => void runAutoNorm()}
                   >
                     <Wand2 size={14} className="mr-1" />
                     Стартирай отново
@@ -7401,7 +7464,18 @@ export function BOQEditorPage() {
                     Възложител: <strong>{eopModal.intel.contracting_authority}</strong> · Прочетени документи: <strong>{eopModal.intel.documents_count}</strong>
                   </div>
                   <div className="text-content-secondary">
-                    Таван без ДДС: <strong>{eopModal.intel.budget_cap_no_vat_eur ? `${eopModal.intel.budget_cap_no_vat_eur.toLocaleString()} €` : 'не е зададен'}</strong> (вкл. {eopModal.intel.contingency_pct}% непредвидени) · Срок: до <strong>{eopModal.intel.schedule_constraints.max_calendar_days} кал. дни</strong> (препоръчителен: {eopModal.intel.schedule_constraints.recommended_calendar_days} дни, {eopModal.intel.schedule_constraints.bad_weather_reserve_pct}% лошо време)
+                    Таван без ДДС: <strong>{eopModal.intel.budget_cap_no_vat_eur ? `${eopModal.intel.budget_cap_no_vat_eur.toLocaleString()} €` : 'не е зададен'}</strong> (вкл. {eopModal.intel.contingency_pct}% непредвидени) · Срок:{' '}
+                    {eopModal.intel.schedule_constraints.max_calendar_days ? (
+                      <strong>до {eopModal.intel.schedule_constraints.max_calendar_days} кал. дни (по документацията)</strong>
+                    ) : (
+                      <strong>не е посочен в документацията - изчислява се от количествата и нормите</strong>
+                    )}
+                    {' · '}Лошо време:{' '}
+                    {eopModal.intel.schedule_constraints.bad_weather_reserve_pct != null
+                      ? `${eopModal.intel.schedule_constraints.bad_weather_reserve_pct}% (по документацията)`
+                      : eopModal.intel.schedule_constraints.bad_weather_reserve_required
+                        ? 'изисква се резерв, без посочен размер - задайте %'
+                        : 'не се изисква'}
                   </div>
 
                   {eopModal.intel.documents_breakdown && eopModal.intel.documents_breakdown.length > 0 && (
@@ -7530,8 +7604,10 @@ export function BOQEditorPage() {
                   <label className="block font-medium text-content-secondary mb-1">Срок (календарни дни)</label>
                   <input
                     type="number"
-                    value={eopModal.durationDays}
-                    onChange={(e) => setEopModal((s) => ({ ...s, durationDays: Number(e.target.value) }))}
+                    value={eopModal.durationDays ?? ''}
+                    placeholder="автоматично"
+                    title="Празно = срокът по документацията, а ако тя не посочва срок - изведен от количествата, нормите и екипите"
+                    onChange={(e) => setEopModal((s) => ({ ...s, durationDays: e.target.value === '' ? null : Number(e.target.value) }))}
                     className="w-full rounded border border-border-light bg-surface-secondary px-2.5 py-1 text-sm"
                   />
                 </div>
@@ -7539,8 +7615,10 @@ export function BOQEditorPage() {
                   <label className="block font-medium text-content-secondary mb-1">Лошо време (%)</label>
                   <input
                     type="number"
-                    value={eopModal.badWeatherPct}
-                    onChange={(e) => setEopModal((s) => ({ ...s, badWeatherPct: Number(e.target.value) }))}
+                    value={eopModal.badWeatherPct ?? ''}
+                    placeholder="по документацията"
+                    title="Празно = резерв само ако документацията посочва такъв"
+                    onChange={(e) => setEopModal((s) => ({ ...s, badWeatherPct: e.target.value === '' ? null : Number(e.target.value) }))}
                     className="w-full rounded border border-border-light bg-surface-secondary px-2.5 py-1 text-sm"
                   />
                 </div>

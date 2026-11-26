@@ -22,6 +22,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
@@ -29,7 +30,56 @@ log = logging.getLogger(__name__)
 
 _pool: ProcessPoolExecutor | None = None
 _pool_lock: asyncio.Lock | None = None
-_pool_broken = False
+# Breaker with backoff (BUGHUNT F21, 2026-11-24). It used to be a bool that stayed True for the
+# process lifetime: one crash (measured 2026-11-23 04:41) left every later match on the in-process
+# fallback until someone restarted the app. Now a failure opens the breaker for a backoff window
+# (60 s, doubling to 10 min) and the next line after it retries a fresh pool.
+_BACKOFF_FIRST_S = 60.0
+_BACKOFF_MAX_S = 600.0
+_broken_until = 0.0
+_backoff_s = 0.0
+_failures = 0
+_last_error = ""
+_up_since: float | None = None
+
+
+def _breaker_open() -> bool:
+    return time.monotonic() < _broken_until
+
+
+def _trip(reason: str, failed: ProcessPoolExecutor | None = None) -> None:
+    """Open the breaker for the next backoff window and drop the pool object.
+
+    ``failed`` is the pool the failing call ran on: the lines in flight when a pool dies all fail
+    together, and only the first of them may count - the rest find the pool already replaced."""
+    global _broken_until, _backoff_s, _failures, _last_error, _pool, _up_since
+    if failed is not None and failed is not _pool:
+        return
+    _failures += 1
+    _backoff_s = _BACKOFF_FIRST_S if _backoff_s <= 0 else min(_backoff_s * 2, _BACKOFF_MAX_S)
+    _broken_until = time.monotonic() + _backoff_s
+    _last_error = reason[:300]
+    p, _pool = _pool, None
+    _up_since = None
+    if p is not None:
+        try:
+            p.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+    log.warning("v2 pool breaker open for %.0fs after failure #%d: %s", _backoff_s, _failures, _last_error)
+
+
+def pool_state() -> dict[str, Any]:
+    """Pool health for telemetry: up / broken (with retry time) / idle."""
+    now = time.monotonic()
+    return {
+        "state": "up" if _pool is not None else ("broken" if now < _broken_until else "idle"),
+        "workers": _size(),
+        "up_for_s": round(now - _up_since, 1) if _up_since is not None else None,
+        "retry_in_s": round(_broken_until - now, 1) if now < _broken_until else 0.0,
+        "failures": _failures,
+        "last_error": _last_error or None,
+    }
 
 
 def _pickle_path():
@@ -43,10 +93,24 @@ def _pickle_path():
     )
 
 
-def _worker_init() -> None:
-    """One-time per worker process: seat the index from the pickle."""
+def _worker_init(parent_dict_hash: str | None = None) -> None:
+    """One-time per worker process: seat the index from the pickle.
+
+    Workers import the matcher code from DISK. When that code was edited but the app was not
+    restarted, a worker's dictionary hash differs from the parent's and it used to re-sign the whole
+    corpus alone (memory exhaustion, 2026-11-23). Refuse instead - the app keeps matching on the
+    in-process fallback and the breaker retries after its backoff (BUGHUNT F21)."""
     from app.modules.cost_match import v2_adapter
 
+    if parent_dict_hash:
+        from app.modules.cost_match.vocab import dict_hash
+
+        mine = dict_hash()
+        if mine != parent_dict_hash:
+            raise RuntimeError(
+                f"v2 pool worker: matcher code changed on disk (dict_hash {mine[:12]} != app "
+                f"{parent_dict_hash[:12]}) - restart :7200 to load it"
+            )
     cache = _pickle_path()
     if not cache.exists():
         raise RuntimeError(
@@ -76,14 +140,18 @@ def _worker_ping() -> int:
 
 
 def _worker_propose(
-    description: str, unit: str | None, bidder: str | None = None
+    description: str,
+    unit: str | None,
+    bidder: str | None = None,
+    allowed_catalogs: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Match one line inside the worker; returns the plain scored dict
     (``card_to_scored`` output travels the boundary - Decimal/str/list
-    only, pickle-safe)."""
+    only, pickle-safe). ``allowed_catalogs`` is a frozenset of str (or
+    None) so it crosses the boundary unchanged."""
     from app.modules.cost_match import v2_adapter
 
-    card = v2_adapter.propose(description, unit, bidder=bidder)
+    card = v2_adapter.propose(description, unit, bidder=bidder, allowed_catalogs=allowed_catalogs)
     return v2_adapter.card_to_scored(card)
 
 
@@ -162,22 +230,23 @@ async def _reconcile_disk_cache() -> None:
 
 
 async def get_pool() -> ProcessPoolExecutor | None:
-    """Boot the pool (initializer-seated indexes), or None when broken."""
-    global _pool, _pool_lock, _pool_broken
-    if _pool_broken:
+    """Boot the pool (initializer-seated indexes), or None while the breaker is open."""
+    global _pool, _pool_lock, _backoff_s, _up_since
+    if _breaker_open():
         return None
     if _pool is not None:
         return _pool
     if _pool_lock is None:
         _pool_lock = asyncio.Lock()
     async with _pool_lock:
-        if _pool_broken:
+        if _breaker_open():
             # Recheck INSIDE the lock: callers that queued while the first boot
             # failed would otherwise each pay a full spawn+pickle-load attempt -
             # measured as 3 failed boots in 2.3s under concurrent first lines.
             return None
         if _pool is not None:
             return _pool
+        p: ProcessPoolExecutor | None = None
         try:
             await _reconcile_disk_cache()
             if sys.platform == "win32":
@@ -193,7 +262,11 @@ async def get_pool() -> ProcessPoolExecutor | None:
                 pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
                 if os.path.exists(pythonw):
                     multiprocessing.set_executable(pythonw)
-            p = ProcessPoolExecutor(max_workers=_size(), initializer=_worker_init)
+            from app.modules.cost_match.vocab import dict_hash
+
+            p = ProcessPoolExecutor(
+                max_workers=_size(), initializer=_worker_init, initargs=(dict_hash(),)
+            )
             loop = asyncio.get_running_loop()
             # One ping per worker: forces every process through its
             # initializer now (a late boot error mid-run would look like a
@@ -205,28 +278,38 @@ async def get_pool() -> ProcessPoolExecutor | None:
                 raise RuntimeError(f"v2 pool worker seated empty index: {counts}")
             log.info("v2 pool up: %d workers, index rows %s", _size(), counts)
             _pool = p
-        except Exception:
+            _up_since = time.monotonic()
+            _backoff_s = 0.0  # a healthy boot resets the backoff ladder
+        except Exception as exc:
             log.exception(
                 "v2 process pool failed to boot; match falls back to in-process propose"
             )
-            _pool_broken = True
+            # A half-built pool kept its spawned workers alive (hunt 2026-11-23) - shut it down.
+            if p is not None:
+                try:
+                    p.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+            _trip(f"boot: {type(exc).__name__}: {exc}")
             return None
     return _pool
 
 
 async def propose_pooled(
-    description: str, unit: str | None, bidder: str | None = None
+    description: str,
+    unit: str | None,
+    bidder: str | None = None,
+    allowed_catalogs: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
     """One line's scored dict via the pool; None = take the fallback path."""
-    global _pool_broken
-    if _pool_broken:
+    if _breaker_open():
         return None
     pool = await get_pool()
     if pool is None:
         return None
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(pool, _worker_propose, description, unit, bidder)
+        return await loop.run_in_executor(pool, _worker_propose, description, unit, bidder, allowed_catalogs)
     except RuntimeError:
         # An intentional bounce (corpus mints drop the pool so workers
         # re-seat the fresh disk pickle) makes this submission land on a
@@ -240,17 +323,13 @@ async def propose_pooled(
         if pool is None:
             return None
         try:
-            return await loop.run_in_executor(pool, _worker_propose, description, unit, bidder)
-        except Exception:
-            pass
-    except Exception:
-        pass
-    log.exception("v2 pool proposal failed; disabling pool for this process")
-    _pool_broken = True
-    try:
-        pool.shutdown(wait=False, cancel_futures=True)
-    except Exception:
-        pass
+            return await loop.run_in_executor(pool, _worker_propose, description, unit, bidder, allowed_catalogs)
+        except Exception as exc:
+            err: BaseException = exc
+    except Exception as exc:
+        err = exc
+    log.exception("v2 pool proposal failed; breaker opens, in-process fallback until retry")
+    _trip(f"propose: {type(err).__name__}: {err}", failed=pool)
     return None
 
 

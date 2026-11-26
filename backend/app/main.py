@@ -107,7 +107,13 @@ from app.core.self_upgrade import (
     runtime_upgrade_enabled,
     runtime_upgrade_refusal,
 )
-from app.dependencies import OptionalUserPayload, RequireRole, get_current_user_id, rls_request_context
+from app.dependencies import (
+    OptionalUserPayload,
+    RequireRole,
+    get_current_user_id,
+    rls_request_context,
+    scope_request_context,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -220,6 +226,13 @@ async def run_schema_heal(app: FastAPI, engine: Any, base: Any) -> None:
     _heal_skipped: list = []
     _heal_raised = False
     try:
+        # Account scope (audit phase 3): map ``tenant_id`` onto every scoped
+        # table BEFORE the heal / create_all reads the metadata, so a fresh
+        # install gets the columns from the models and an upgraded one from
+        # alembic v70 - the same set either way, decided by one rule.
+        from app.modules.accounts.scope import ensure_tenant_columns
+
+        ensure_tenant_columns(base)
         migrated = await postgres_auto_migrate(engine, base, skipped=_heal_skipped)
         if migrated:
             logger.info("PostgreSQL auto-migration: %d schema objects (columns + indexes) added", migrated)
@@ -1907,7 +1920,7 @@ def create_app() -> FastAPI:
         # a refused request must not pay for token decoding or a tenant lookup,
         # and an anonymous caller must get the 403 rather than a 401. Inert
         # unless OE_DEMO_READ_ONLY is on - see app.core.demo_read_only.
-        dependencies=[Depends(demo_read_only_guard), Depends(rls_request_context)],
+        dependencies=[Depends(demo_read_only_guard), Depends(rls_request_context), Depends(scope_request_context)],
         # NOTE: do NOT set default_response_class=ORJSONResponse here.
         # FastAPI's own deprecation warning explains why: "FastAPI now
         # serializes data directly to JSON bytes via Pydantic when a
@@ -2340,12 +2353,13 @@ def create_app() -> FastAPI:
                     status_code=401,
                 )
             try:
-                from app.dependencies import decode_access_token
-                from app.config import get_settings as _gs
-                from app.database import auth_session_factory
-                from app.modules.users.models import User as _User
-                from app.core.permissions import ROLE_HIERARCHY, Role, _resolve_role
                 from uuid import UUID as _UUID
+
+                from app.config import get_settings as _gs
+                from app.core.permissions import ROLE_HIERARCHY, Role, _resolve_role
+                from app.database import auth_session_factory
+                from app.dependencies import decode_access_token
+                from app.modules.users.models import User as _User
 
                 payload = decode_access_token(auth[7:].strip(), _gs())
                 sub = payload.get("sub")
@@ -2823,8 +2837,9 @@ def create_app() -> FastAPI:
             _schema = "unknown"
             _lanes = {}
             try:
-                from app.database import async_session_factory
                 from sqlalchemy import text as _text
+
+                from app.database import async_session_factory
 
                 _required = {
                     "corpus_signature": ("oe_costs_sig_terms", "oe_costs_trgm"),
@@ -2861,8 +2876,7 @@ def create_app() -> FastAPI:
                         else "ok"
                     )
             except Exception:
-                _lanes = {k: "unchecked" for k in (
-                    "corpus_signature", "norm_gram", "norm_precedent")}
+                _lanes = dict.fromkeys(("corpus_signature", "norm_gram", "norm_precedent"), "unchecked")
             app.state._lc_schema_rev = _schema
             app.state._lc_lanes = _lanes
         result["schema_rev"] = _schema
@@ -5877,7 +5891,8 @@ def create_app() -> FastAPI:
         # being left to whoever watches the boot log.
         async def _notify_db_ready() -> None:
             try:
-                from sqlalchemy import func as _f, select as _sel
+                from sqlalchemy import func as _f
+                from sqlalchemy import select as _sel
 
                 from app.database import async_session_factory
                 from app.modules.costs.models import CostItem
@@ -5909,13 +5924,17 @@ def create_app() -> FastAPI:
                     # build is what makes the first real batch run fast).
                     # A broken warm reports itself loudly - this block once
                     # swallowed a TypeError at every boot and warmed nothing.
-                    from app.modules.norm_expansion import gaudi_analysis as _ga_warm
                     from app.modules.cost_match.repository import CostBaseRepository as _WarmRepo
+                    from app.modules.norm_expansion import gaudi_analysis as _ga_warm
 
                     await _ga_warm._token_idf(_ns)
                     await _ga_warm._kom_index(_ns)
                     await _ga_warm._prec_index(_ns)
-                    await _WarmRepo(_ns)._bg_snapshot(cost_source=None, region=None, catalog_id=None)
+                    # The scope snapshot (~1.4 GB, ~60-77 s of Python) only serves the legacy v1
+                    # lane and the AI-estimator ranker. With the v2 lane live it is built lazily on
+                    # first such use instead of at every boot (hunt 2026-11-23).
+                    if os.environ.get("OE_MATCHER_V2") != "1":
+                        await _WarmRepo(_ns)._bg_snapshot(cost_source=None, region=None, catalog_id=None)
                     # v2 matcher: the app process no longer seats its own
                     # 259k-row index copy at boot (~2.4GB RSS for a copy the
                     # pool workers already hold). In-process seat stays lazy

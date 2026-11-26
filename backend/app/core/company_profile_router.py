@@ -24,11 +24,14 @@ migration.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
 from app.core.app_branding import MAX_LOGO_DATA_URL_CHARS
 from app.core.company_profile import (
+    DEFAULT_COMPANY_PROFILE,
     LOGO_IMAGE_TYPES,
     MAX_ADDRESS_CHARS,
     MAX_ADDRESS_LINES,
@@ -42,9 +45,26 @@ from app.core.company_profile import (
     sanitise,
     write_company_profile,
 )
-from app.dependencies import RequireRole, get_current_user_payload
+from app.dependencies import RequireRole, SessionDep, get_current_user_payload
 
 router = APIRouter(tags=["company-profile"])
+
+# Audit phase 4: writes go to the caller's account unless ``?scope=platform``
+# (platform admin only) asks for the install default file.
+ScopeParam = Annotated[str | None, Query(description="'platform' = edit the install default (platform admin only)")]
+
+
+async def _write(session, scope: str | None, profile: dict | None) -> None:
+    from app.modules.accounts.settings import SETTING_COMPANY_PROFILE, resolve_write_target, write_account_setting
+
+    target = resolve_write_target(scope)
+    if target is None:
+        if profile is None:
+            reset_company_profile()
+        else:
+            write_company_profile(profile)
+        return
+    await write_account_setting(session, target, SETTING_COMPANY_PROFILE, profile)
 
 #: The accepted logo types as MIME names, for the options and the refusal.
 _LOGO_MIME_TYPES = [f"image/{kind}" for kind in LOGO_IMAGE_TYPES]
@@ -190,7 +210,9 @@ def _refuse_an_unusable_logo(submitted: str | None) -> None:
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def put_company_profile(body: CompanyProfileUpdate) -> CompanyProfileResponse:
+async def put_company_profile(
+    body: CompanyProfileUpdate, session: SessionDep = None, scope: ScopeParam = None
+) -> CompanyProfileResponse:
     """Admin: set the letterhead. Merged over what is stored, then sanitised.
 
     ``None`` leaves the stored value alone, so the form can save one field at a
@@ -203,7 +225,9 @@ async def put_company_profile(body: CompanyProfileUpdate) -> CompanyProfileRespo
     current = read_company_profile()
     patch = {key: value for key, value in body.model_dump().items() if value is not None}
     current.update(patch)
-    return CompanyProfileResponse(**write_company_profile(current))
+    clean = sanitise(current)
+    await _write(session, scope, None if clean == DEFAULT_COMPANY_PROFILE else clean)
+    return CompanyProfileResponse(**read_company_profile())
 
 
 @router.delete(
@@ -217,6 +241,7 @@ async def put_company_profile(body: CompanyProfileUpdate) -> CompanyProfileRespo
     include_in_schema=False,
     dependencies=[Depends(RequireRole("admin"))],
 )
-async def delete_company_profile() -> CompanyProfileResponse:
-    """Admin: clear the letterhead, so documents print without one again."""
-    return CompanyProfileResponse(**reset_company_profile())
+async def delete_company_profile(session: SessionDep = None, scope: ScopeParam = None) -> CompanyProfileResponse:
+    """Admin: clear the account's letterhead (back to the platform default), or the install's."""
+    await _write(session, scope, None)
+    return CompanyProfileResponse(**read_company_profile())

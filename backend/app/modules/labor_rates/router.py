@@ -235,6 +235,22 @@ async def publish_template(
     ``costs.create`` (the output is a cost item).
     """
     template = await _load_owned_template(service, template_id, user_id, payload)
+    # The output is a corpus row: the shared corpus (no catalog) is admin-only, a catalog row
+    # needs the catalog's owner (BUGHUNT F13, operator decision 2026-11-23) - same rule as the
+    # costs routes' _require_corpus_write_right.
+    is_admin = (payload or {}).get("role") == "admin"
+    if data.catalog_id is None:
+        if not is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Shared corpus rows are admin-only; publish into your own catalog instead.",
+            )
+    else:
+        from app.modules.costs.service import CostCatalogService
+
+        await CostCatalogService(service.session).get_owned_catalog(
+            data.catalog_id, owner_id=user_id, is_admin=is_admin
+        )
     try:
         item = await service.publish_template_as_cost_item(
             template.id,

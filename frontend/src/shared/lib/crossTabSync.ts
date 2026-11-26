@@ -56,11 +56,38 @@ export function broadcastDataChanged(path?: string): void {
 export function installCrossTabSync(queryClient: QueryClient): () => void {
   const ch = getChannel();
   if (!ch) return () => {};
+  // Coalesced (hunt 2026-11-23): every write in one tab refetched every active query in the
+  // others, once per write - a cell-editing burst in tab A meant a refetch storm (incl. the
+  // 3,000-row BOQ) in tab B. Now a burst becomes ONE refetch after 750 ms of quiet; a hidden
+  // tab only marks its cache stale and refetches once when it becomes visible again. Same data
+  // in the end, far fewer requests.
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let staleWhileHidden = false;
+  const flush = () => {
+    timer = null;
+    void queryClient.invalidateQueries();
+  };
   const handler = (event: MessageEvent<SyncMessage>) => {
-    if (event.data?.type === 'oe:data-changed') {
+    if (event.data?.type !== 'oe:data-changed') return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      staleWhileHidden = true;
+      void queryClient.invalidateQueries({ refetchType: 'none' });
+      return;
+    }
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(flush, 750);
+  };
+  const onVisible = () => {
+    if (typeof document !== 'undefined' && !document.hidden && staleWhileHidden) {
+      staleWhileHidden = false;
       void queryClient.invalidateQueries();
     }
   };
   ch.addEventListener('message', handler);
-  return () => ch.removeEventListener('message', handler);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+  return () => {
+    ch.removeEventListener('message', handler);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+    if (timer) clearTimeout(timer);
+  };
 }

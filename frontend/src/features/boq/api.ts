@@ -2359,6 +2359,28 @@ export const boqApi = {
       body,
     ),
 
+  /* Авто-нормирай as a server-side job (Batch A W4): start (or get the
+   * running one back), poll with ``items_from`` = applied items already
+   * received, re-attach after a refresh, stop after the current chunk. */
+  startAutoNormJob: (boqId: string, body: NormAutoApplyRequest) =>
+    apiPost<NormAutoJob, NormAutoApplyRequest>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs`,
+      body,
+    ),
+  getAutoNormJob: (boqId: string, jobId: string, itemsFrom = 0, signal?: AbortSignal) =>
+    apiGet<NormAutoJob>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs/${encodeURIComponent(jobId)}?items_from=${itemsFrom}`,
+      { signal },
+    ),
+  getActiveAutoNormJob: (boqId: string) =>
+    apiGet<NormAutoJob>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs/active?items_from=0`,
+    ),
+  cancelAutoNormJob: (boqId: string, jobId: string) =>
+    apiPost<NormAutoJob>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs/${encodeURIComponent(jobId)}/cancel`,
+    ),
+
   inspectEopTender: (tenderId: string) =>
     apiGet<EopTenderIntelligenceResponse>(
       `/v1/boq/eop-tender/${encodeURIComponent(tenderId)}/`,
@@ -3312,6 +3334,27 @@ export interface NormAutoApplyResponse {
   norm_db_written: boolean;
 }
 
+/** Server-side Авто-нормирай job handle (Batch A W4). */
+export interface NormAutoJob {
+  job_id: string;
+  boq_id: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  started_at: string;
+  finished_at: string | null;
+  applied: number;
+  scaled_to_kcc: number;
+  skipped: number;
+  processed: number;
+  remaining: number | null;
+  candidates: number | null;
+  /** Applied items from index ``items_from`` on; ``items_total`` counts all. */
+  items_total: number;
+  items_from: number;
+  items: NormAutoApplyItem[];
+  error: string | null;
+  cancel_requested: boolean;
+}
+
 export interface NormAnalysisApplyResponse {
   applied: boolean;
   jifwr: string;
@@ -3389,10 +3432,11 @@ export interface EopTenderIntelligenceResponse {
     max_profit_pct: number;
   };
   schedule_constraints: {
-    max_calendar_days: number;
-    recommended_calendar_days: number;
-    bad_weather_reserve_pct: number;
-    bad_weather_reserve_days: number;
+    max_calendar_days: number | null;
+    recommended_calendar_days: number | null;
+    bad_weather_reserve_required?: boolean;
+    bad_weather_reserve_pct: number | null;
+    bad_weather_reserve_days: number | null;
     start_milestone: string;
     end_milestone: string;
     requires_workforce_diagram: boolean;
@@ -3430,8 +3474,8 @@ export interface TenderPackageRequestPayload {
   budget_cap_no_vat?: number | null;
   top_up_amount?: number;
   top_up_count?: number;
-  duration_days?: number;
-  bad_weather_pct?: number;
+  duration_days?: number | null;
+  bad_weather_pct?: number | null;
   include_itr_staff?: boolean;
   output_dir?: string | null;
   force_rebuild_from_db?: boolean;

@@ -124,18 +124,42 @@ def install(session_class: type[Session]) -> None:
     def _scope_transaction(session, transaction, connection) -> None:  # noqa: ANN001, ARG001
         if not rls_enabled():
             return
-        value = _request_tenant.get()
-        if value is _UNSET:
-            # Background/system session: keep the connecting (superuser) role so
-            # jobs, the event bus and seeds keep working. Such work is trusted
-            # system code; to scope it, run it under the BYPASSRLS system role.
+        decision = transaction_scope_decision()
+        if decision is None:
+            # Background/system session, or a platform admin's request: keep the
+            # connecting (superuser) role so jobs, the event bus, seeds and
+            # cross-account platform work keep working. Such work is trusted.
             return
-        # Request context (authenticated tenant string, or None for anonymous).
+        # Request context (authenticated account string, or None for anonymous).
         # Downgrade to the non-superuser role so policies bite, then scope to the
-        # tenant. A failure here MUST propagate: running the rest of the
+        # account. A failure here MUST propagate: running the rest of the
         # transaction as the superuser would silently bypass the policies.
         connection.exec_driver_sql(f'SET LOCAL ROLE "{APP_ROLE}"')
         connection.execute(
             text("SELECT set_config(:name, :val, true)"),
-            {"name": GUC_NAME, "val": value or ""},
+            {"name": GUC_NAME, "val": decision or ""},
         )
+
+
+def transaction_scope_decision() -> str | None:
+    """What a transaction starting now should do: ``None`` = keep the superuser
+    (no request bound, or a platform admin's request); otherwise the account
+    string to stamp into the GUC (``""`` for an anonymous request = fail closed).
+
+    Pure over the two contextvars so it is unit-testable. The platform-admin
+    exemption (audit phase 5) mirrors the ORM filter in
+    ``app.modules.accounts.scope``: the DB backstop must not hide other
+    accounts from the one role that is defined as seeing all of them, and the
+    DDL-ish admin endpoints (reindex, repairs) still need the owner's rights.
+    """
+    value = _request_tenant.get()
+    if value is _UNSET:
+        return None
+    try:
+        from app.modules.accounts.scope import is_platform_admin_request
+
+        if is_platform_admin_request():
+            return None
+    except Exception:  # noqa: BLE001 - a scope lookup failure must fail CLOSED (downgrade)
+        pass
+    return str(value) if value else ""

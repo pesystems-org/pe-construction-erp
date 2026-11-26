@@ -221,6 +221,17 @@ def has_letterhead(profile: Any) -> bool:
 _profile_cache: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
 
 
+def _account_overlay() -> dict[str, Any] | None:
+    """The current account's stored letterhead, or ``None`` (use the file)."""
+    try:
+        from app.modules.accounts.settings import SETTING_COMPANY_PROFILE, account_setting
+
+        value = account_setting(SETTING_COMPANY_PROFILE)
+    except Exception:  # noqa: BLE001 - the file is always a valid fallback
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _forget_profile(data_dir: Path | None) -> None:
     """Drop any cached parse of the profile file.
 
@@ -236,6 +247,10 @@ def read_company_profile(data_dir: Path | None = None) -> dict[str, str]:
     A fresh ``dict`` is returned each call so callers can never mutate the
     cache. Never raises: every failure path logs and falls back.
     """
+    # Audit phase 4: the account's letterhead first, the platform file after.
+    overlay = _account_overlay()
+    if overlay is not None:
+        return sanitise(overlay)
     path = company_profile_path(data_dir)
     key = str(path)
     try:

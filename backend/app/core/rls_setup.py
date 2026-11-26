@@ -61,10 +61,15 @@ _TENANT_COLUMN = "tenant_id"
 # Global reference data that must never be tenant-filtered even if it somehow
 # grew a ``tenant_id`` column - filtering it would break every tenant. These
 # have no tenant_id today, so this is belt-and-braces.
+# ``oe_costs_catalog`` left this set in audit phase 5: since phase 3 a catalog
+# is the ACCOUNT's (the "Потвърдени цени" catalog holds its confirmed prices)
+# and carries ``tenant_id``; the shared evidence catalogs have a NULL tenant and
+# stay readable under the mine-or-unattributed policy, so policing the table
+# closes the only account table the backstop was skipping (measured live
+# 2026-11-26: 133/134 policied before, 134/134 after).
 _NEVER_POLICY: frozenset[str] = frozenset(
     {
         "oe_costs_item",
-        "oe_costs_catalog",
         "oe_regional_indices",
         "oe_catalog_resource",
         "oe_cost_item_usage",

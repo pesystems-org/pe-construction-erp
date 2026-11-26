@@ -1536,6 +1536,13 @@ def _stamp_cost_item_compat(
     return False
 
 
+# Duplicate-check index per BOQ (perf 2026-11-23): {boq_id: ((row count, content hash sum),
+# {fingerprint: [(position id, ordinal), ...] in sort order})}. Process-local, revalidated by a
+# DB-side stamp on every use, so a stale entry is never trusted; bounded to recent bills.
+_DUP_INDEX_CACHE: dict[uuid.UUID, tuple[tuple[int, int], dict[tuple[str, str, str, str], list[tuple[uuid.UUID, str]]]]] = {}
+_DUP_INDEX_CACHE_MAX = 32
+
+
 def _content_fingerprint(
     description: str | None,
     unit: str | None,
@@ -3067,6 +3074,34 @@ class BOQService:
         # (model refactor).
         try:
             target = _content_fingerprint(description, unit, quantity, unit_rate)
+            bind = self.session.get_bind()
+            if getattr(getattr(bind, "dialect", None), "name", "") == "postgresql":
+                # perf (2026-11-23): the scan re-read and re-fingerprinted EVERY position on every
+                # write (quadratic over a batch - 30-55% of an Авто-нормирай run). The bill's
+                # fingerprint index is cached per process and revalidated on every call by a
+                # database-side content stamp; only a changed stamp re-reads the rows. Same rows,
+                # same order, same first colliding ordinal -> the same warnings as the full scan.
+                stamp = await self.position_repo.content_stamp_for_boq(boq_id)
+                cached = _DUP_INDEX_CACHE.get(boq_id)
+                if cached is not None and cached[0] == stamp:
+                    index = cached[1]
+                else:
+                    rows, row_stamp = await self.position_repo.list_content_keys_with_hash_for_boq(boq_id)
+                    index = {}
+                    for pos in rows:
+                        index.setdefault(
+                            _content_fingerprint(pos.description, pos.unit, pos.quantity, pos.unit_rate),
+                            [],
+                        ).append((pos.id, pos.ordinal))
+                    _DUP_INDEX_CACHE.pop(boq_id, None)
+                    _DUP_INDEX_CACHE[boq_id] = (row_stamp, index)
+                    while len(_DUP_INDEX_CACHE) > _DUP_INDEX_CACHE_MAX:
+                        _DUP_INDEX_CACHE.pop(next(iter(_DUP_INDEX_CACHE)))
+                for pos_id, ordinal in index.get(target, ()):
+                    if exclude_id is not None and pos_id == exclude_id:
+                        continue
+                    return ordinal
+                return None
             for pos in await self.position_repo.list_content_keys_for_boq(boq_id):
                 if exclude_id is not None and pos.id == exclude_id:
                     continue
@@ -3236,7 +3271,7 @@ class BOQService:
         # can never report a bill as empty.
         handed = positions_by_boq or {}
         missing = [b for b in boq_ids if b not in handed]
-        positions_by_boq = {**handed, **(await self.position_repo.list_all_for_boqs(missing) if missing else {})}
+        positions_by_boq = {**handed, **(await self.position_repo.list_rollup_rows_for_boqs(missing) if missing else {})}
         project_by_boq = await self.position_repo.project_ids_for_boqs(boq_ids)
 
         fx_by_project = await self._resolve_project_fx_for_projects(list(set(project_by_boq.values())))

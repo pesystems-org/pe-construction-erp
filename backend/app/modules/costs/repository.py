@@ -20,7 +20,6 @@ from sqlalchemy.orm.util import identity_key
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.expression import ColumnElement
 
-from app.modules.costs.corpus_gate import corpus_write_armed
 from app.modules.costs.hazards import hazard_sql_flag, hazards_in, query_names_a_hazard
 from app.modules.costs.models import CostItem
 from app.modules.costs.schemas import UNSPECIFIED_CATEGORY
@@ -798,18 +797,28 @@ class CostItemRepository:
         return list(result.scalars().all())
 
     async def create(self, item: CostItem) -> CostItem:
-        """Insert a new cost item."""
-        async with corpus_write_armed(self.session):
-            self.session.add(item)
-            await self.session.flush()
+        """Insert a new cost item.
+
+        The caller arms the corpus write gate (BUGHUNT F23, 2026-11-24): this method used to
+        arm it itself, so ANY caller wrote the corpus without deciding to. A caller that forgets
+        now fails loudly at the DB gate trigger instead of writing silently. The sanctioned
+        callers (costs/service.py create/update/delete/bulk_import) arm first.
+        """
+        self.session.add(item)
+        await self.session.flush()
         return item
 
     async def update_fields(self, item_id: uuid.UUID, **fields: object) -> None:
-        """Update specific fields on a cost item."""
+        """Update specific fields on a cost item.
+
+        The caller arms the corpus write gate (BUGHUNT F23, 2026-11-24): this method used to
+        arm it itself, so ANY caller wrote the corpus without deciding to. A caller that forgets
+        now fails loudly at the DB gate trigger instead of writing silently. The sanctioned
+        callers (costs/service.py create/update/delete/bulk_import) arm first.
+        """
         stmt = update(CostItem).where(CostItem.id == item_id).values(**fields)
-        async with corpus_write_armed(self.session):
-            await self.session.execute(stmt)
-            await self.session.flush()
+        await self.session.execute(stmt)
+        await self.session.flush()
         # Expire cached ORM instances so the next get_by_id re-reads from DB
         instance = self.session.identity_map.get(identity_key(CostItem, item_id))
         if instance is None:
@@ -822,10 +831,15 @@ class CostItemRepository:
             self.session.expire(instance, computed)
 
     async def bulk_create(self, items: list[CostItem]) -> list[CostItem]:
-        """Insert multiple cost items at once."""
-        async with corpus_write_armed(self.session):
-            self.session.add_all(items)
-            await self.session.flush()
+        """Insert multiple cost items at once.
+
+        The caller arms the corpus write gate (BUGHUNT F23, 2026-11-24): this method used to
+        arm it itself, so ANY caller wrote the corpus without deciding to. A caller that forgets
+        now fails loudly at the DB gate trigger instead of writing silently. The sanctioned
+        callers (costs/service.py create/update/delete/bulk_import) arm first.
+        """
+        self.session.add_all(items)
+        await self.session.flush()
         return items
 
     async def search(
@@ -944,6 +958,14 @@ class CostItemRepository:
             )
         else:
             base = select(CostItem).where(CostItem.is_active.is_(True))
+            if catalog_id is None:
+                # Audit phase 3: unpinned browse = shared market + MY account's
+                # catalogs, never another account's confirmed prices.
+                from app.modules.accounts.pricing import visible_cost_item_clause
+
+                _vis = visible_cost_item_clause(CostItem)
+                if _vis is not None:
+                    base = base.where(_vis)
 
         mem_rank = None
         mem_ids: list[Any] = []
@@ -1338,6 +1360,12 @@ class CostItemRepository:
             first then code-ascending.
         """
         base = select(CostItem).where(CostItem.is_active.is_(True))
+        # Audit phase 3: same visibility rule as the browse path above.
+        from app.modules.accounts.pricing import visible_cost_item_clause
+
+        _vis = visible_cost_item_clause(CostItem)
+        if _vis is not None:
+            base = base.where(_vis)
 
         predicate = synonym_text_predicate(q)
         if predicate is not None:
@@ -1615,7 +1643,7 @@ def _claim_matches(
 
 async def record_tombstone(
     session: AsyncSession,
-    item: "CostItem",
+    item: CostItem,
     *,
     actor_id: uuid.UUID | None = None,
 ) -> None:

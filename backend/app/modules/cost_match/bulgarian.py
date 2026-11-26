@@ -167,7 +167,11 @@ _OBJECT_LOCATION_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('floor', re.compile(r'\bподов(?:а|о|и)?\b', re.I)),
     ('wall', re.compile(r'\b(?:стенен|стенна|стенно|стенни)\b', re.I)),
     ('plinth', re.compile(r'\b(?:цокълен|цокълна|цокълно|цокълни)\b', re.I)),
-    ('facade', re.compile(r'\bфасад(?:ен|на|но|ни)\b', re.I)),
+    # Exterior = facade for object identity ("външна мазилка" == "фасадна мазилка");
+    # interior is its own value, so "вътрешни зидове" vs "фасадни зидове" and
+    # "вътрешна" vs "външна канализация" no longer pass on silence (BUGHUNT F6, 2026-11-23).
+    ('facade', re.compile(r'\b(?:фасад(?:ен|на|но|ни)|външ(?:ен|на|но|ни|ния|ната|ното|ните))\b', re.I)),
+    ('interior', re.compile(r'\bвътреш(?:ен|на|но|ни|ния|ната|ното|ните)\b', re.I)),
 )
 
 # Abbreviation / merge repair for corpus and BOQ text. Seed descriptions
@@ -236,6 +240,20 @@ _RAW_DEABBREV_PAIRS: tuple[tuple[str, str], ...] = (
         (r'\bдоставкаи\b', 'доставка и'),                      # и glued to доставка
         (r'\bоствака(?=\s+и\s+монтаж)', 'доставка'),           # leading д eaten
         (r'\bд\s*[+\/]\s*м\b', 'доставка и монтаж'),   # "Д+М" / "д/м" = доставка и монтаж
+        # Hyphen / dot bill abbreviations (BUGHUNT F8, 2026-11-23; meanings checked on live
+        # corpus rows: м-ж 455 rows 'доставка и м-ж на филтър', д-ка 61, д-ж 8 'д-ж водост.тръби',
+        # полаг. 9, зем. 60 'изкоп с багер зем.почви', у-вия 34 / ут. 118 'при 2 ут.у-вия').
+        # Unexpanded, a 'Д-КА И М-Ж X' line signed NO operation and could not vote with its
+        # spelled-out twin 'Доставка и монтаж на X'.
+        (r'\bд-ка\b', 'доставка'),
+        (r'\bм-ж\b', 'монтаж'),
+        (r'\bд-ж\b', 'демонтаж'),
+        (r'\bполаг\.', 'полагане'),
+        (r'\bзем\.\s*(?=маси|почв)', 'земни'),
+        (r'\bут\.\s*(?=у-ви|услов)', 'утежнени'),
+        (r'\bнорм\.\s*(?=у-ви|услов)', 'нормални'),
+        (r'\bу-вия\b', 'условия'),
+        (r'\bу-вие\b', 'условие'),
         (r'\bдаставка\b', 'доставка'),
         (r'\bдосавка\b', 'доставка'),
         (r'\bдоствка\b', 'доставка'),
@@ -414,7 +432,7 @@ def deabbreviate(text: str | None) -> str:
 # drain, compact - are priced per object elsewhere, so a quotation silent
 # about them is missing evidence, never a contradiction. Everything else
 # is part of the priced verb bundle and a gap is a conflict.
-ANCILLARY_OPS = frozenset({'excavate', 'backfill', 'haul', 'drain', 'fill', 'compact',
+ANCILLARY_OPS = frozenset({'excavate', 'backfill', 'haul', 'load', 'drain', 'fill', 'compact',
                            'bore', 'weld', 'level', 'prune', 'grout', 'trace', 'prepare'})
 
 # Whole phrases that annotate a detail, not the work itself. Masked before
@@ -650,6 +668,8 @@ _REMOVAL_OPS = frozenset(
     {'haul', 'transport', 'load', 'unload', 'demolish', 'dismantle', 'excavate'})
 _JOINT_ROPE_RE = re.compile(r"\b(?:уплътнител\w*\s+връв\w*|въже\w*.*\bфуг\w*|връв\w*.*\bфуг\w*)\b")
 _PIPE_BORE_RE = re.compile(r"\bпевп\b|[фø∅]\s*\d+|\bdn\s*\d+")
+# Polyethylene grade marker: PE80 / PE100 / ПЕВП 100 / HDPE 100 (see the bare-bore rule).
+_PE_GRADE_RE = re.compile(r"(?<!\w)(?:pe|пе|певп|hdpe|pehd)\s*-?\s*(80|100)(?!\d|[.,]\d|\s*мм|\s*mm)", re.I)
 _JOINT_WORD_RE = re.compile(r"\bфуг\w*|\bвръв\w*|\bвъже\w*")
 _SUBBASE_LAYER_RE = re.compile(r"\b(?:дренаж\w*\s+сло\w*|сло\w*|възглавниц\w*|подложк\w*|основ\w*|пласт|банкет\w*|зърнометр\w*|легл\w*|присипк\w*)\b")
 _PIPE_FORM_RE = re.compile(r"\b(?:тръб\w*|гофриран\w*|тръбопровод\w*|канал\w*\s+за\s+кабел)\b")
@@ -664,6 +684,8 @@ _CASING_STRIP_RE = re.compile(
 )
 _WIDTH_RE = re.compile(r"\bшир(?:ина|\.)?\b", re.I)
 _DEPTH_RE = re.compile(r"\bдълб(?:очина|\.)?\b", re.I)
+# Trench depth by the bill symbol: "Н = или < 2 м", "H<2м", "Н до 2м" (Cyrillic or Latin H).
+_H_DEPTH_RE = re.compile(r"(?<!\w)[НH]\s*(?=(?:=|<|≤|>|до\b))", re.I)
 _INCHES_RE = re.compile(r"(?<!\w)(?:[фФ∅Øø]|DN\s*)?\s*(\d+(?:[.,]\d+)?(?:\s+\d+/\d+|/\d+)?)\s*(?:\"|″|``|''|'|′|инч\w*)", re.I)
 _INCH_DENOMINATORS = frozenset({'2', '4', '8', '16', '32'})
 
@@ -832,6 +854,21 @@ def is_boilerplate(text: str) -> bool:
     return not strip_boilerplate(text)
 
 
+# Deverbal process nouns (-ване/-яне/-ане/-ене) name the billed ACTION,
+# never the priced object: "боядисване" is the paint op's own name and
+# "анкериране" the reinforce op's. Concrete thing-nouns that merely
+# double as ops (армировка = rebar AND reinforcing) end in noun endings
+# and keep their object claim; system nouns (осветление, изолация,
+# покритие, съоръжение) end in -ие/-ция/-тие and stay out of this class.
+_PROCESS_NOUN_RE = re.compile(r"(?:ване|яне|ане|ене)$", re.I)
+# A parenthesized "A или B" names alternative REALISATIONS of one billed
+# work - mounting method, finish option - never conjunctive scope:
+# "монтаж (бетониране или анкериране)" is install work whose fixing
+# method the site chooses. Only the explicit "или" marks an alternation;
+# included-requirement parens ("(с демонтаж на ...)") are real scope.
+_ALT_METHOD_PAREN_RE = re.compile(r"\([^()]*\bили\b[^()]*\)")
+
+
 @lru_cache(maxsize=131072)
 def parse_work(text: str) -> WorkIdentity:
     from app.modules.cost_match.matcher import (
@@ -870,12 +907,27 @@ def parse_work(text: str) -> WorkIdentity:
         for i, (value, pattern) in enumerate(_OBJECT_RES)
         if (m := pattern.search(main))
     ]
-    obj = min(entities)[4] if entities else None
     exclusions = list(_EXCLUDE.finditer(norm))
     positive = norm
     for match in reversed(exclusions):
         positive = positive[:match.start()] + ' ' + positive[match.end():]
     operations = {value for value, pattern in _OP_RES if pattern.search(positive)}
+    # A process noun that leads the clause is the co-billed ACTION's own
+    # name, not the priced object: in "Ремонт и боядиcване на пейки" the
+    # benches are what the work acts on, so street_furniture - not the
+    # paint gerund - owns the cell. The demotion fires only when the line
+    # bills other work alongside (a lone "Боядисване на стена" IS painting
+    # work and keeps its cell) and only while a non-process candidate
+    # exists to take the object slot; with no thing-noun the gerund keeps
+    # the family it always had.
+    if len(operations) > 1:
+        thing_entities = [
+            e for e in entities
+            if not _PROCESS_NOUN_RE.search(main[e[5][0]:e[5][1]].strip())
+        ]
+        if thing_entities:
+            entities = thing_entities
+    obj = min(entities)[4] if entities else None
     operations.update(
         op_id
         for op_id, objs, pat in compiled_context_op_patterns()
@@ -980,6 +1032,25 @@ def parse_work(text: str) -> WorkIdentity:
     if obj == 'joint_seal' and 'fill' in operations:
         operations.discard('fill')
         operations.add('grout')
+    # An op evidenced ONLY inside a parenthesized "A или B" alternation is
+    # scope detail - one of several acceptable realisations, not required
+    # work: "(бетониране или анкериране)" leaves the line install-class.
+    # Ops also proven outside the alternation (or added programmatically,
+    # like ``grout``) keep their headline; included-requirement parens
+    # carry no "или" and are untouched.
+    alt_spans = [m.span() for m in _ALT_METHOD_PAREN_RE.finditer(positive)]
+    alt_main_spans = [m.span() for m in _ALT_METHOD_PAREN_RE.finditer(main)]
+    alt_bundled_ops: frozenset = frozenset()
+    if alt_spans and operations:
+        alt_only = {
+            v for v, p in _OP_RES
+            if v in operations
+            and (hits := list(p.finditer(positive)))
+            and all(any(s <= h.start() < e for s, e in alt_spans) for h in hits)
+        }
+        if alt_only:
+            operations -= alt_only
+            alt_bundled_ops = frozenset(alt_only)
     supply = bool(_SUPPLY_RE.search(norm))
     existing_obj_work = bool(_EXISTING_OBJ_WORK_RE.search(norm))
     no_supply = bool(_NO_SUPPLY_RE.search(norm)) or (
@@ -991,11 +1062,18 @@ def parse_work(text: str) -> WorkIdentity:
     # lands on, not the line's supply - "боя по тухлена зидария" prices
     # paint over masonry, not bricks; "зиждане на тухлена зидария" does
     # supply bricks (на-governed object position survives).
+    # Same alternation doctrine as the ops above: a material named ONLY
+    # inside a "(A или B" choice is one acceptable option, not required
+    # evidence - "(бетониране или анкериране)" cannot demand concrete.
+    # A material also named outside the alternation keeps its claim.
     materials = {
         value
         for value, pattern in _MATERIAL_RES
-        for m in pattern.finditer(main)
-        if not _SUBSTRATE_PREP_RE.search(main[:m.start()])
+        if any(
+            not _SUBSTRATE_PREP_RE.search(main[:m.start()])
+            and not any(s <= m.start() < e for s, e in alt_main_spans)
+            for m in pattern.finditer(main)
+        )
     }
     # Bill convention: "боядисване с латекс" prices material+labor - the
     # named consumable IS the supply claim, no доставка verb needed.
@@ -1007,6 +1085,12 @@ def parse_work(text: str) -> WorkIdentity:
     if scope is None and work and materials and not no_supply and not (
         operations & _REMOVAL_OPS
     ):
+        scope = 'supply_install'
+    # Reinforcing carries its steel: Bulgarian bills price 'Армиране' per kg/t WITH the
+    # bars, exactly like 'Доставка и монтаж на армировка'. Read as labour-only it was
+    # vetoed out of its own voter cell by the op-class gate (BUGHUNT F3, 2026-11-23).
+    # Labour-only phrasing ('само труд', 'без доставка') still wins via no_supply.
+    if scope is None and 'reinforce' in operations and not no_supply and not existing_obj_work:
         scope = 'supply_install'
     # Bill convention, object form: an install-class op governing a billable
     # object carries the object's supply inside the rate ("Полагане СВТ
@@ -1048,7 +1132,7 @@ def parse_work(text: str) -> WorkIdentity:
     bundled_ops = frozenset(
         v for v, p in _OP_RES
         if marker and p.search(norm[marker.end():]) and not p.search(main)
-    )
+    ) | alt_bundled_ops
     # Binder adjectives inside a prepared-mix phrase ("цименто-пясъчен
     # разтвор", "пясъчно-циментова замазка") describe the mix, not separate
     # material asks - the priced work is mortar-class whatever the binder.
@@ -1095,7 +1179,7 @@ def parse_work(text: str) -> WorkIdentity:
         obj = 'pipe'
     if (obj is None or obj in {'bottom', 'foundation', 'aggregate'}) and (materials & {'gravel', 'sand', 'stone'}) and (
         _SUBBASE_LAYER_RE.search(main)
-        or (obj is None and (materials & {'gravel', 'stone'}) and not (operations and operations <= {'haul', 'clean'}))
+        or (obj is None and (materials & {'gravel', 'stone'}) and not (operations and operations <= {'haul', 'load', 'clean'}))
     ):
         obj = 'subbase'
     # Strip trailing casing-placement detail before spec extraction so a
@@ -1109,11 +1193,24 @@ def parse_work(text: str) -> WorkIdentity:
         specs['diameter'] -= leading
         if not specs['diameter']:
             del specs['diameter']
-    if obj == 'earthwork' and specs.get('dim_len') and _WIDTH_RE.search(text) and _DEPTH_RE.search(text):
-        # Standard trench geometry band ("с ширина 0,60 до 1,20м и дълбочина
-        # от 0 до 2м") on an earthwork line: soil class + manual/mech method
-        # carries the rate.
-        specs.pop('dim_len', None)
+    if obj == 'earthwork' and specs.get('dim_len') and (_WIDTH_RE.search(text) or _DEPTH_RE.search(text)):
+        # Trench geometry ("с ширина 0,60 до 1,20м и дълбочина от 0 до 2м"): the WIDTH
+        # band does not change the priced work (soil class + manual/mech method carry
+        # it), but the DEPTH band does - bills price "дълбочина до 1,5м" and "до 2,8м" as
+        # separate positions (operator decision 2026-11-23, BUGHUNT F7). Depth leaves the
+        # range-aware dim_len (where any two "до N" ceilings overlap) for its own class
+        # of plain band values, so bands match exactly: "до 2м" == "0-2м", 1,5 != 2,8.
+        # Depth is said as "дълбочина до 2м" OR with the bill symbol "Н = или < 2 м" / "H<2м".
+        depth = set()
+        for m in list(_DEPTH_RE.finditer(text)) + list(_H_DEPTH_RE.finditer(text)):
+            clause = re.split(r"\s+и\s+|,(?!\d)|[;(]|\bшир", text[m.start():], maxsplit=1)[0]
+            depth |= {v.lstrip('<>=') for v in extract_specs(clause.replace('∅', 'ф')).get('dim_len', ())}
+        if depth:
+            specs.pop('dim_len', None)
+            specs['trench_depth'] = depth
+        # No depth found: keep dim_len exactly as before this rule existed - a width-only
+        # line must not lose a depth stated in a form this parser does not read (battery
+        # line #286, 2026-11-23).
     if obj == 'countertop':
         specs.pop('dim_pair', None)
         specs.pop('dim_len', None)
@@ -1242,6 +1339,11 @@ def parse_work(text: str) -> WorkIdentity:
     if obj in _DN_BORE_OBJECTS:
         claimed = {p for vals in specs.values() for v in vals
                    for p in v.replace('/', 'x').split('x')}
+        # PE80 / PE100 is the polyethylene GRADE, not a bore: 80 and 100 are no PE outside
+        # diameters (PE ODs run ...75, 90, 110...), yet both sit in the DN band, so "ПЕВП 100
+        # ... ∅90" minted {100, 90} and matched "... ∅225" through the shared 100
+        # (BUGHUNT F7 side-find, 2026-11-23). "ПЕВП 110" (a real OD) is untouched.
+        claimed |= {m.group(1) for m in _PE_GRADE_RE.finditer(spec_source)}
         bare_dn = {n for n in (_number(v) for v in _free_numerals(spec_source, obj))
                    if n in _DN_BARE_NUMERALS} - claimed
         if bare_dn:

@@ -343,6 +343,11 @@ _HEADERS_BY_LANGUAGE: dict[str, dict[str, tuple[str, ...]]] = {
             # оценяване" as the quantity column, never as a rate.
             "референтно количество", "референтни количества",
             "референтно количество за оценяване", "референтно кол-во",
+            # "Условно количество" - the conditional quantity a private BOQ
+            # prints for its own estimate ("условно количество (само за
+            # оценката)"); same buyer-set-quantity class as прогнозно and
+            # референтно.
+            "условно количество", "условни количества", "условно кол-во",
         ),
         "unit_rate": (
             "ед. цена", "ед.цена", "ед цена", "единична цена", "ец. цена",

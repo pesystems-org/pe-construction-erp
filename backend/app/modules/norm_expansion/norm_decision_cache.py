@@ -9,8 +9,8 @@ This module remembers the *decision* keyed on the line's semantic
 signature (the same work-identity the cost matcher signs): object
 family, op class, unit class, specs, materials, word roots, chapter and
 the dictionary hash that produced them. A gate-verified verdict computed
-once is then reused wherever the same work reappears - any phrasing,
-any bill, any process.
+once is then reused wherever the same line reappears - same text, unit, section and
+min_score - on any bill, in any process (exact key since 2026-11-24, see decision_key).
 
 Honesty rules:
 - Only decisions that were actually APPLIED are stored (a chosen УСН
@@ -66,17 +66,34 @@ def _load() -> dict[str, dict[str, Any]]:
     return _entries
 
 
-def _flush() -> None:
-    if _entries is None:
-        return
+def _write(entries: dict[str, dict[str, Any]]) -> None:
     p = _path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_entries, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
         tmp.replace(p)
     except OSError:
         pass
+
+
+def _flush() -> None:
+    if _entries is None:
+        return
+    _write(_entries)
+
+
+async def flush_async() -> None:
+    """Persist once, off the event loop (perf 2026-11-23): the batch used to rewrite the whole
+    4 MB file synchronously per stored decision - ~270 x 45 ms = a 12-13 s freeze of EVERY
+    request at the end of each auto-norm chunk. The dict is copied on the loop (so a concurrent
+    store cannot mutate it mid-dump), then serialised and written in a worker thread."""
+    import asyncio
+
+    if _entries is None:
+        return
+    snapshot = dict(_entries)
+    await asyncio.to_thread(_write, snapshot)
 
 
 async def _corpus_stamp(session: AsyncSession) -> tuple[int, str, int, str] | None:
@@ -107,11 +124,26 @@ async def _corpus_stamp(session: AsyncSession) -> tuple[int, str, int, str] | No
     return _stamp
 
 
-def decision_key(description: str, unit: str | None, section_context: str | None) -> str:
-    """Work-identity key: signature fields + section signature + dict_hash.
+def _exact(text_: str | None) -> str:
+    return " ".join((text_ or "").split()).casefold()
 
-    Paraphrases of the same work collapse to one key; a different spec or
-    object produces a different one - a stricter-but-honest partition.
+
+def decision_key(
+    description: str,
+    unit: str | None,
+    section_context: str | None,
+    min_score: float | None = None,
+) -> str:
+    """Exact decision key: the line's own normalized text, unit, section text and min_score,
+    plus the signature fields and dict_hash.
+
+    Batch A W2 (2026-11-24): the key used to be the signature alone, so paraphrases shared one
+    entry and a hit replayed a verdict decided for ANOTHER line - measured 12 of 2,787 lines
+    different from a fresh search, and 4 lines different between two identical runs, because
+    entry validity also depends on when a mid-run heal moves the corpus stamp. With the exact
+    inputs in the key a hit replays what a fresh search of THIS line would decide under the same
+    corpus (searches are deterministic: cache-off runs are identical). Identical lines on a re-run
+    or another bill still hit; different phrasings no longer share a verdict.
     """
     from app.modules.cost_match.sign import sign
 
@@ -133,7 +165,13 @@ def decision_key(description: str, unit: str | None, section_context: str | None
         ctx = "|".join(
             (ss.object_family or "", repr(ss.specs), repr(sorted(ss.word_roots)))
         )
-    raw = repr(fields) + "##" + ctx
+    exact = (
+        _exact(description),
+        _exact(unit),
+        _exact(section_context),
+        "" if min_score is None else f"{float(min_score):.4f}",
+    )
+    raw = repr(fields) + "##" + ctx + "##" + repr(exact)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -162,8 +200,10 @@ async def store(
     precedent_id: str | None,
     score: float,
     name: str,
+    flush: bool = True,
 ) -> None:
-    """Record a gate-verified applied decision. Never called for skips."""
+    """Record a gate-verified applied decision. Never called for skips. Batch callers pass
+    ``flush=False`` and call :func:`flush_async` once."""
     stamp = await _corpus_stamp(session)
     if stamp is None:
         return
@@ -181,4 +221,5 @@ async def store(
         oldest = sorted(e, key=lambda k: e[k].get("at", 0))[: len(e) - _MAX_ENTRIES]
         for k in oldest:
             e.pop(k, None)
-    _flush()
+    if flush:
+        _flush()

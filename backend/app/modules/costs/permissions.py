@@ -17,5 +17,8 @@ def register_cost_permissions() -> None:
             "costs.update": Role.EDITOR,
             "costs.delete": Role.MANAGER,
             "costs.bulk_import": Role.EDITOR,
+            # Shared-state writes (region-wide resource prices, base markets, regional base
+            # loads, global vector indexes): admin-only (BUGHUNT F13/F14, 2026-11-23).
+            "costs.shared_admin": Role.ADMIN,
         },
     )

@@ -193,6 +193,135 @@ function jsonLdSoftwareVersion(): Plugin {
 // detect itself by comparing.
 const FRONTEND_SIG = `fe-${Date.now().toString(36)}`;
 
+// Chunk naming rules (hunt 2026-11-23: moved out of manualChunks). rolldown's manualChunks
+// compatibility turns each name into a group that ALSO swallows its dependencies, so the
+// ag-grid group captured React and the cesium group captured Vite's preload helper - the
+// entry then statically loaded both heavy chunks (13 MB raw / 3.5 MB gz first paint).
+// advancedChunks with priorities lets the framework group claim its modules first.
+function classifyChunk(id: string): string | undefined {
+          // i18n locales: each ``src/app/locales/<code>.ts`` is fetched
+          // on demand via dynamic import in ``i18n.ts``. Vite emits one
+          // chunk per locale automatically; pin a stable name so cache
+          // keys survive minor unrelated edits.  Checked first because
+          // these are source files, not node_modules (the guard below
+          // would otherwise skip them).
+          // The code is not always two letters.  Six catalogues are named
+          // otherwise - en-US, es-MX, es-CL, es-CO, pt-BR, fil - and a
+          // two-letter pattern left every one of them unnamed here.  They
+          // still got a chunk each, because the dynamic import splits them
+          // either way, so nothing about the build looked wrong.  What they
+          // lost was the ``i18n-`` prefix, which is what ``globIgnores`` and
+          // the runtime cache lane below both key on.  Measured on the
+          // 15.0.0 build that put 15.6 MB of locale catalogues into the
+          // precache manifest, which is precisely what the comment above
+          // ``globIgnores`` says must never happen again.
+          const localeMatch = id.match(/[\\/]src[\\/]app[\\/]locales[\\/]([a-z]{2,3}(?:-[A-Z]{2})?)\.ts$/);
+          if (localeMatch) return `i18n-${localeMatch[1]}`;
+          // Vite's module-preload helper (`__vitePreload`) is a virtual module
+          // ("\0vite/preload-helper.js"). Left unassigned, Rollup folds it into
+          // whichever vendor chunk shares its import signature (it landed in
+          // vendor-maplibre), forcing the entry to statically import that ~1 MB
+          // chunk just to get the ~1 KB helper every lazy() route uses. Pin it to
+          // its own chunk. Checked before the node_modules guard because the
+          // virtual id contains no "node_modules" (V321-PERF-04).
+          if (id.includes('vite/preload-helper')) return 'vendor-preload';
+          // rolldown names its runtime helper differently - same reason to pin it (hunt 2026-11-23:
+          // the entry statically imported the 4.8 MB vendor-cesium chunk for one helper symbol).
+          if (id.includes('rolldown/runtime') || id.includes('rolldown:runtime')) return 'vendor-preload';
+          if (!id.includes('node_modules')) return;
+          // A bare CSS side-effect import (e.g. maplibre-gl's stylesheet,
+          // which the dashboard map widget imports eagerly so markers
+          // position correctly on first paint) must not be grouped into a
+          // heavy JS vendor chunk. Grouping the CSS with the JS forces the
+          // entry to statically pull that vendor's ~1 MB JS just to fetch
+          // the stylesheet. Returning undefined lets Vite co-locate the CSS
+          // with its importing chunk, so the JS stays truly async behind its
+          // dynamic import (V321-PERF-02).
+          if (/\.css($|\?)/.test(id)) return;
+          // DOMPurify is shared by the eager app shell (Markdown + the always
+          // mounted floating chat panel, via isomorphic-dompurify), the lazy
+          // Cesium globe, and the PDF export stack (jspdf). Unassigned, Rollup
+          // bucketed it into vendor-cesium, so the entry statically imported the
+          // 4.8 MB cesium chunk just to get the sanitizer (and vendor-pdf-export
+          // dynamically imported cesium for the same reason). Pin DOMPurify to
+          // its own tiny chunk; the entry imports that, and cesium / pdf-export
+          // share it. node_modules/dompurify does not match the isomorphic
+          // wrapper, so both are listed (V321-PERF-05).
+          if (
+            id.includes('node_modules/dompurify') ||
+            id.includes('node_modules/isomorphic-dompurify')
+          )
+            return 'vendor-dompurify';
+          // ── Heavy, route-only vendors → dedicated async chunks ───────
+          // These libraries are only reached through `lazy()` route
+          // chunks (BOQ editor, dashboard map, PDF/DWG takeoff, Excel
+          // export, flow editor).  Pinning each to its own chunk keeps
+          // them OUT of the initial `index` chunk and lets multiple
+          // routes share a single cached copy instead of duplicating the
+          // payload per route chunk (V320-PERF-01).  Order: most specific
+          // first; map rule before any generic react rule so the
+          // `react-map-gl` adapter rides with maplibre, not vendor-react.
+          if (id.includes('node_modules/exceljs')) return 'vendor-exceljs';
+          if (
+            id.includes('node_modules/maplibre-gl') ||
+            id.includes('node_modules/react-map-gl')
+          )
+            return 'vendor-maplibre';
+          if (id.includes('node_modules/ag-grid-')) return 'vendor-ag-grid';
+          // d3-* packages serve BOTH recharts (scale/shape/format) and
+          // @xyflow/system (drag/zoom/selection). Filing them into
+          // vendor-recharts made vendor-flow import vendor-recharts, and
+          // d3-* cross-imports closed it back into a circular chunk pair.
+          // A dedicated vendor-d3 keeps the graph a DAG:
+          //   vendor-flow -> vendor-d3 <- vendor-recharts.
+          if (id.includes('node_modules/d3-')) return 'vendor-d3';
+          if (id.includes('node_modules/recharts')) return 'vendor-recharts';
+          if (id.includes('node_modules/@xyflow/')) return 'vendor-flow';
+          if (id.includes('node_modules/@dnd-kit/')) return 'vendor-dnd';
+          if (id.includes('node_modules/three')) return 'vendor-three';
+          // CesiumJS — Geo Hub. Optional dep (~3 MB minified). Lives
+          // in its own chunk so the main bundle never pays the cost
+          // when the user never visits /geo.
+          if (
+            id.includes('node_modules/cesium') ||
+            id.includes('node_modules/@cesium/')
+          )
+            return 'vendor-cesium';
+          if (id.includes('node_modules/pdfjs-dist')) return 'vendor-pdf';
+          // jsPDF + html2canvas (PDF report export) — distinct from the
+          // recharts charting stack so a page that only charts doesn't
+          // drag in the PDF generator and vice-versa.
+          if (id.includes('node_modules/jspdf') || id.includes('node_modules/html2canvas'))
+            return 'vendor-pdf-export';
+          if (
+            id.includes('node_modules/yjs') ||
+            id.includes('node_modules/y-webrtc') ||
+            id.includes('node_modules/y-websocket') ||
+            id.includes('node_modules/y-protocols') ||
+            id.includes('node_modules/lib0')
+          )
+            return 'vendor-collab';
+          // ── Framework / always-loaded vendors ────────────────────────
+          // React's own small dependencies were unassigned, so the bundler filed them into
+          // whichever heavy chunk used them first: `scheduler` landed in vendor-cesium and
+          // `use-sync-external-store` in vendor-ag-grid, making the entry statically load both
+          // (13 MB raw / 3.5 MB gz on every first paint; hunt 2026-11-23). Pin them, and `clsx`
+          // (vendor-recharts), with the framework chunk.
+          if (
+            id.includes('node_modules/scheduler/') ||
+            id.includes('node_modules/use-sync-external-store/') ||
+            id.includes('node_modules/clsx/')
+          )
+            return 'vendor-react';
+          if (id.includes('node_modules/react-dom/')) return 'vendor-react';
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react-router-dom/') || id.includes('node_modules/react-router/')) return 'vendor-react';
+          if (id.includes('node_modules/@tanstack/react-query')) return 'vendor-query';
+          if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next') || id.includes('node_modules/i18next-browser-languagedetector') || id.includes('node_modules/i18next-http-backend')) return 'vendor-i18n';
+  return undefined;
+}
+
+const FRAMEWORK_CHUNKS = new Set(['vendor-preload', 'vendor-react', 'vendor-query', 'vendor-i18n', 'vendor-dompurify']);
+
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
@@ -555,111 +684,17 @@ export default defineConfig({
     },
     rollupOptions: {
       output: {
-        manualChunks(id) {
-          // i18n locales: each ``src/app/locales/<code>.ts`` is fetched
-          // on demand via dynamic import in ``i18n.ts``. Vite emits one
-          // chunk per locale automatically; pin a stable name so cache
-          // keys survive minor unrelated edits.  Checked first because
-          // these are source files, not node_modules (the guard below
-          // would otherwise skip them).
-          // The code is not always two letters.  Six catalogues are named
-          // otherwise - en-US, es-MX, es-CL, es-CO, pt-BR, fil - and a
-          // two-letter pattern left every one of them unnamed here.  They
-          // still got a chunk each, because the dynamic import splits them
-          // either way, so nothing about the build looked wrong.  What they
-          // lost was the ``i18n-`` prefix, which is what ``globIgnores`` and
-          // the runtime cache lane below both key on.  Measured on the
-          // 15.0.0 build that put 15.6 MB of locale catalogues into the
-          // precache manifest, which is precisely what the comment above
-          // ``globIgnores`` says must never happen again.
-          const localeMatch = id.match(/[\\/]src[\\/]app[\\/]locales[\\/]([a-z]{2,3}(?:-[A-Z]{2})?)\.ts$/);
-          if (localeMatch) return `i18n-${localeMatch[1]}`;
-          // Vite's module-preload helper (`__vitePreload`) is a virtual module
-          // ("\0vite/preload-helper.js"). Left unassigned, Rollup folds it into
-          // whichever vendor chunk shares its import signature (it landed in
-          // vendor-maplibre), forcing the entry to statically import that ~1 MB
-          // chunk just to get the ~1 KB helper every lazy() route uses. Pin it to
-          // its own chunk. Checked before the node_modules guard because the
-          // virtual id contains no "node_modules" (V321-PERF-04).
-          if (id.includes('vite/preload-helper')) return 'vendor-preload';
-          if (!id.includes('node_modules')) return;
-          // A bare CSS side-effect import (e.g. maplibre-gl's stylesheet,
-          // which the dashboard map widget imports eagerly so markers
-          // position correctly on first paint) must not be grouped into a
-          // heavy JS vendor chunk. Grouping the CSS with the JS forces the
-          // entry to statically pull that vendor's ~1 MB JS just to fetch
-          // the stylesheet. Returning undefined lets Vite co-locate the CSS
-          // with its importing chunk, so the JS stays truly async behind its
-          // dynamic import (V321-PERF-02).
-          if (/\.css($|\?)/.test(id)) return;
-          // DOMPurify is shared by the eager app shell (Markdown + the always
-          // mounted floating chat panel, via isomorphic-dompurify), the lazy
-          // Cesium globe, and the PDF export stack (jspdf). Unassigned, Rollup
-          // bucketed it into vendor-cesium, so the entry statically imported the
-          // 4.8 MB cesium chunk just to get the sanitizer (and vendor-pdf-export
-          // dynamically imported cesium for the same reason). Pin DOMPurify to
-          // its own tiny chunk; the entry imports that, and cesium / pdf-export
-          // share it. node_modules/dompurify does not match the isomorphic
-          // wrapper, so both are listed (V321-PERF-05).
-          if (
-            id.includes('node_modules/dompurify') ||
-            id.includes('node_modules/isomorphic-dompurify')
-          )
-            return 'vendor-dompurify';
-          // ── Heavy, route-only vendors → dedicated async chunks ───────
-          // These libraries are only reached through `lazy()` route
-          // chunks (BOQ editor, dashboard map, PDF/DWG takeoff, Excel
-          // export, flow editor).  Pinning each to its own chunk keeps
-          // them OUT of the initial `index` chunk and lets multiple
-          // routes share a single cached copy instead of duplicating the
-          // payload per route chunk (V320-PERF-01).  Order: most specific
-          // first; map rule before any generic react rule so the
-          // `react-map-gl` adapter rides with maplibre, not vendor-react.
-          if (id.includes('node_modules/exceljs')) return 'vendor-exceljs';
-          if (
-            id.includes('node_modules/maplibre-gl') ||
-            id.includes('node_modules/react-map-gl')
-          )
-            return 'vendor-maplibre';
-          if (id.includes('node_modules/ag-grid-')) return 'vendor-ag-grid';
-          // d3-* packages serve BOTH recharts (scale/shape/format) and
-          // @xyflow/system (drag/zoom/selection). Filing them into
-          // vendor-recharts made vendor-flow import vendor-recharts, and
-          // d3-* cross-imports closed it back into a circular chunk pair.
-          // A dedicated vendor-d3 keeps the graph a DAG:
-          //   vendor-flow -> vendor-d3 <- vendor-recharts.
-          if (id.includes('node_modules/d3-')) return 'vendor-d3';
-          if (id.includes('node_modules/recharts')) return 'vendor-recharts';
-          if (id.includes('node_modules/@xyflow/')) return 'vendor-flow';
-          if (id.includes('node_modules/@dnd-kit/')) return 'vendor-dnd';
-          if (id.includes('node_modules/three')) return 'vendor-three';
-          // CesiumJS — Geo Hub. Optional dep (~3 MB minified). Lives
-          // in its own chunk so the main bundle never pays the cost
-          // when the user never visits /geo.
-          if (
-            id.includes('node_modules/cesium') ||
-            id.includes('node_modules/@cesium/')
-          )
-            return 'vendor-cesium';
-          if (id.includes('node_modules/pdfjs-dist')) return 'vendor-pdf';
-          // jsPDF + html2canvas (PDF report export) — distinct from the
-          // recharts charting stack so a page that only charts doesn't
-          // drag in the PDF generator and vice-versa.
-          if (id.includes('node_modules/jspdf') || id.includes('node_modules/html2canvas'))
-            return 'vendor-pdf-export';
-          if (
-            id.includes('node_modules/yjs') ||
-            id.includes('node_modules/y-webrtc') ||
-            id.includes('node_modules/y-websocket') ||
-            id.includes('node_modules/y-protocols') ||
-            id.includes('node_modules/lib0')
-          )
-            return 'vendor-collab';
-          // ── Framework / always-loaded vendors ────────────────────────
-          if (id.includes('node_modules/react-dom/')) return 'vendor-react';
-          if (id.includes('node_modules/react/') || id.includes('node_modules/react-router-dom/') || id.includes('node_modules/react-router/')) return 'vendor-react';
-          if (id.includes('node_modules/@tanstack/react-query')) return 'vendor-query';
-          if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next') || id.includes('node_modules/i18next-browser-languagedetector') || id.includes('node_modules/i18next-http-backend')) return 'vendor-i18n';
+        advancedChunks: {
+          groups: [
+            {
+              name: (id: string) => {
+                const n = classifyChunk(id);
+                return n && FRAMEWORK_CHUNKS.has(n) ? n : null;
+              },
+              priority: 100,
+            },
+            { name: (id: string) => classifyChunk(id) ?? null, priority: 10 },
+          ],
         },
       },
     },

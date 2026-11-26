@@ -689,12 +689,12 @@ def test_canonized_median_none_when_nothing_verified(
 def test_canonized_median_converts_bgn_through_the_peg(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """39.1166 BGN == 20.00 EUR at the irrevocable peg - the median must
+    """39.1166 BGN == 26.00 EUR by the legacy-BGN evidence rule (/1.95583 *1.3, F25) - the median must
     convert member rates into the bill currency before averaging, or a
     BGN row competes as if it were ~2x more expensive than it is."""
 
     async def _run() -> None:
-        eur = _mk_item(code="E1", unit="m2", description="Полагане на гранитогрес", rate="20")
+        eur = _mk_item(code="E1", unit="m2", description="Полагане на гранитогрес", rate="26")
         bgn = _mk_item(code="B1", unit="m2", description="Полагане на гранитогрес", rate="39.1166")
         bgn.currency = "BGN"
         _one_row_bench(monkeypatch, eur, bgn)
@@ -704,7 +704,7 @@ def test_canonized_median_converts_bgn_through_the_peg(
 
     results = asyncio.run(_run())
     med = matcher_mod.canonized_median(results, currency="EUR")
-    assert med["median"] == 20.0
+    assert med["median"] == 26.0
     assert med["n_excluded_currency"] == 0
     assert med["currency"] == "EUR"
 

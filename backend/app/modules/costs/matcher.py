@@ -2386,18 +2386,14 @@ def _to_match_result(
 # evidence between the two is exact arithmetic, not an FX guess. Any other
 # currency pair is refused: averaging an unknown-denomination rate into the
 # median would silently fabricate the line's price.
-_BGN_PER_EUR = 1.95583
 
 
 def _rate_in_currency(rate: float, src: str, dst: str) -> float | None:
-    src, dst = (src or "").upper(), (dst or "").upper()
-    if not src or not dst:
-        return None
-    if src == dst:
-        return rate
-    if {src, dst} == {"EUR", "BGN"}:
-        return rate / _BGN_PER_EUR if dst == "EUR" else rate * _BGN_PER_EUR
-    return None
+    # Evidence conversion: BGN -> EUR carries the legacy era uplift (BUGHUNT F25, 2026-11-24 -
+    # this used the bare peg while the v2 matcher and the KCC feed applied x1.3).
+    from app.modules.costs.currency import evidence_rate_in_currency
+
+    return evidence_rate_in_currency(rate, src, dst)
 
 
 def compute_canon_price(rates: list[float] | tuple[float, ...], seed_key: str = "") -> float | None:

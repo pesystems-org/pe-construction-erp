@@ -16,6 +16,7 @@ by editing); operator rows delete freely.
 
 from __future__ import annotations
 
+import functools
 import re
 import uuid
 from decimal import Decimal
@@ -25,10 +26,24 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.cost_match.matcher import normalize_text
+from app.modules.costs.corpus_gate import corpus_write_armed
 from app.modules.costs.repository import _CYR_LOWER, _CYR_UPPER
 from app.modules.norm_expansion.gaudi_analysis import _fold_corrupt_chars
 
 _NS = uuid.uuid5(uuid.NAMESPACE_URL, "https://tenderops.io/gaudi-norms")
+
+
+def _armed_norm_write(fn):
+    """Admin norm editor = a sanctioned writer of the norm library (v68 gate; BUGHUNT F16/F18,
+    2026-11-23). Callers are admin-only routes (norms.admin). The gate opens for exactly this
+    call and is restored afterwards, so write authority never leaks into the caller's
+    transaction. (Also fixes delete_norm, whose gram delete hit the v67-gated
+    oe_norm_task_gram unarmed.)"""
+    @functools.wraps(fn)
+    async def wrapper(session, *args, **kwargs):
+        async with corpus_write_armed(session):
+            return await fn(session, *args, **kwargs)
+    return wrapper
 
 
 def _uid(table: str, key: str) -> str:
@@ -281,6 +296,7 @@ async def _alloc_res_kod(session: AsyncSession, group_id: int) -> str:
     return f"опер{n:03d}"
 
 
+@_armed_norm_write
 async def create_norm(
     session: AsyncSession,
     *,
@@ -313,6 +329,7 @@ async def create_norm(
     return await norm_detail(session, jifwr)
 
 
+@_armed_norm_write
 async def update_norm(
     session: AsyncSession,
     jifwr: str,
@@ -428,6 +445,7 @@ async def search_resource_detail(
     }
 
 
+@_armed_norm_write
 async def delete_norm(session: AsyncSession, jifwr: str) -> None:
     t = await norm_detail(session, jifwr)
     if t is None:

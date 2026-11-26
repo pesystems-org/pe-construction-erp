@@ -182,13 +182,17 @@ export function CorpusMatchBanner({
     refetchOnWindowFocus: false,
   });
   useEffect(() => {
+    // Only a fresh answer may re-attach (hunt 2026-11-23): on remount the cached "running" entry
+    // arrived before the refetch, so a job that had already finished was polled again and its
+    // result applied twice (duplicate toast + invalidations).
+    if (!activeJobQuery.isFetchedAfterMount) return;
     const job = activeJobQuery.data;
     if (job && job.status === 'running' && pollJobId === null) {
       setPollJobId(job.job_id);
       setProgress({ done: job.lines_done ?? null, total: job.lines_total ?? null });
       setMatchStartedAt(Date.parse(job.started_at) || Date.now());
     }
-  }, [activeJobQuery.data, pollJobId]);
+  }, [activeJobQuery.data, activeJobQuery.isFetchedAfterMount, pollJobId]);
 
   // On mount: is a bulk confirm already running for this BOQ? If so, resume
   // polling it - the rulings are written either way, but only the poll makes
@@ -280,7 +284,11 @@ export function CorpusMatchBanner({
   useEffect(() => {
     if (!pollJobId) return;
     let cancelled = false;
+    // Abort, not just mute: the poll loop used to keep fetching every 3 s after unmount, and a
+    // return to the page started a second loop (hunt 2026-11-23).
+    const ctrl = new AbortController();
     pollBoqMatchJob(boqId, pollJobId, {
+      signal: ctrl.signal,
       onProgress: (job) => {
         if (!cancelled) setProgress({ done: job.lines_done ?? null, total: job.lines_total ?? null });
       },
@@ -297,6 +305,7 @@ export function CorpusMatchBanner({
       });
     return () => {
       cancelled = true;
+      ctrl.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pollJobId, boqId]);

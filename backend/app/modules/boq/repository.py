@@ -534,6 +534,43 @@ class PositionRepository:
             grouped.setdefault(pos.boq_id, []).append(pos)
         return grouped
 
+    async def list_rollup_rows_for_boqs(
+        self,
+        boq_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, list[Row]]:
+        """Every position of a SET of BOQs as lightweight rows for the money rollup.
+
+        Projection sibling of :meth:`list_all_for_boqs` (hunt 2026-11-23): the bill register
+        (``POST /boqs/by-projects/``, the slowest endpoint in the log - p50 8 s, worst 415 s) and
+        every ``compute_boq_totals`` caller decoded the FULL ``metadata`` (133 MB over the base)
+        into ORM entities to read four keys. ``metadata_`` here carries exactly those keys -
+        ``resources``, ``currency``, ``position_currency``, ``project_currency`` - built in SQL;
+        absent keys stay absent (``jsonb_strip_nulls``), so ``_leaf_total_base_with_resources``
+        / ``_position_currency`` / ``_is_section`` / ``_calculate_markup_amounts_scoped`` see the
+        same values. Same order and no limit, as :meth:`list_all_for_boqs`.
+        """
+        if not boq_ids:
+            return {}
+        from sqlalchemy import JSON as _JSON
+        from sqlalchemy import literal_column
+
+        slim_meta = literal_column(
+            "jsonb_strip_nulls(jsonb_build_object("
+            "'resources', metadata->'resources', 'currency', metadata->'currency', "
+            "'position_currency', metadata->'position_currency', "
+            "'project_currency', metadata->'project_currency'))",
+            type_=_JSON,
+        ).label("metadata_")
+        stmt = (
+            select(Position.boq_id, *POSITION_ROLLUP_COLUMNS, slim_meta)
+            .where(Position.boq_id.in_(boq_ids))
+            .order_by(Position.boq_id, Position.sort_order, Position.ordinal)
+        )
+        grouped: dict[uuid.UUID, list[Row]] = {}
+        for row in (await self.session.execute(stmt)).all():
+            grouped.setdefault(row.boq_id, []).append(row)
+        return grouped
+
     async def list_rollup_rows_for_boq(
         self,
         boq_id: uuid.UUID,
@@ -882,6 +919,52 @@ class PositionRepository:
             .order_by(Position.sort_order, Position.ordinal)
         )
         return list((await self.session.execute(stmt)).all())
+
+    # Content stamp of a bill (perf 2026-11-23): one 64-bit hash per row over exactly the four
+    # columns the duplicate check compares, NULL kept distinct from '' (chr(1)), columns
+    # separated by chr(31). (row count, hash sum) changes whenever any row's compared content
+    # changes - metadata/norm writes leave it alone. PostgreSQL only (hashtextextended).
+    _CONTENT_HASH_SQL = (
+        "hashtextextended(coalesce(description, chr(1)) || chr(31) || coalesce(unit, chr(1))"
+        " || chr(31) || coalesce(quantity, chr(1)) || chr(31) || coalesce(unit_rate, chr(1)), 0)"
+    )
+
+    async def content_stamp_for_boq(self, boq_id: uuid.UUID) -> tuple[int, int]:
+        """``(row count, sum of per-row content hashes)`` for a BOQ, computed in the database."""
+        from sqlalchemy import text as _text
+
+        row = (
+            await self.session.execute(
+                _text(
+                    f"SELECT count(*), coalesce(sum({self._CONTENT_HASH_SQL}), 0) "
+                    "FROM oe_boq_position WHERE boq_id = :b"
+                ),
+                {"b": str(boq_id)},
+            )
+        ).first()
+        return int(row[0]), int(row[1])
+
+    async def list_content_keys_with_hash_for_boq(self, boq_id: uuid.UUID) -> tuple[list[Row], tuple[int, int]]:
+        """``list_content_keys_for_boq`` rows (same columns, same order) plus the content stamp of
+        exactly those rows - built from the same result set, so the stamp can never describe a
+        different snapshot than the rows it is cached with."""
+        from sqlalchemy import literal_column
+
+        stmt = (
+            select(
+                Position.id,
+                Position.ordinal,
+                Position.description,
+                Position.unit,
+                Position.quantity,
+                Position.unit_rate,
+                literal_column(self._CONTENT_HASH_SQL).label("content_hash"),
+            )
+            .where(Position.boq_id == boq_id)
+            .order_by(Position.sort_order, Position.ordinal)
+        )
+        rows = list((await self.session.execute(stmt)).all())
+        return rows, (len(rows), sum(int(r.content_hash) for r in rows))
 
     async def reference_code_exists_in_project(
         self,

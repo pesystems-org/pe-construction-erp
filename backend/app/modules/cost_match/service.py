@@ -38,6 +38,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -46,7 +47,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.events import event_bus
 from app.modules.cost_match import events
@@ -65,8 +66,8 @@ from app.modules.cost_match.matcher import (
     normalize_text,
     normalize_unit,
     query_scope_intent,
-    score_match,
     scopes_conflict,
+    score_match,
     suggestion_rate,
     unit_rate_factor,
     units_compatible,
@@ -122,18 +123,18 @@ from app.modules.cost_match.schemas import (
     MatchRunUpdate,
     WebEstimateResponse,
 )
+from app.modules.cost_match.semantic_feedback import decode_link, encode_link, semantic_links
 from app.modules.cost_match.validators import (
     evaluate_result,
     evaluate_run,
     merge_reports,
 )
-from app.modules.cost_match.semantic_feedback import decode_link, encode_link, semantic_links
 from app.modules.cost_match.webverify import (
-
     WebVerifyError,
     estimate_signature,
     fetch_estimate,
 )
+from app.modules.costs.currency import legacy_bgn_to_eur
 from app.modules.costs.models import CostItem
 from app.modules.costs.repository import _folded
 
@@ -213,10 +214,8 @@ BOQ_BASIS_MANUAL = "manual"
 # other currency pair is still withheld, never converted.
 BGN_PER_EUR = Decimal("1.95583")
 _FIXED_CURRENCY_RATES = frozenset({"BGN", "EUR"})
-# Era uplift applied on legacy-BGN -> EUR evidence: BGN prices stopped being
-# minted when Bulgaria adopted the euro, and the peg alone under-quotes a
-# stale BGN price by the inflation since (~30%, operator ruling 2026-10-27).
-_LEGACY_BGN_INFLATION_UPLIFT = Decimal("1.3")
+# Legacy-BGN -> EUR EVIDENCE converts through app.modules.costs.currency.legacy_bgn_to_eur
+# (peg + ~30% era uplift, operator ruling 2026-10-27) - one rule for every lane (BUGHUNT F25).
 
 _TIER_BASIS = {
     TIER_EXACT: BOQ_BASIS_EXACT,
@@ -503,7 +502,8 @@ def _to_candidate(item: CostItem, locale: str) -> Candidate:
     if currency == "BGN":
         parsed = _parse_rate(rate)
         if parsed is not None:
-            rate = str(parsed / BGN_PER_EUR)
+            # Legacy-BGN evidence rule, peg + era uplift (BUGHUNT F25, 2026-11-24).
+            rate = str(legacy_bgn_to_eur(parsed))
             currency = "EUR"
     cand = Candidate(
         ref=str(item.id),
@@ -621,8 +621,8 @@ def _build_price_suggestion_from_result(
     Кандидати drawer and Excel export always have the canonized shortlist
     and median (including single-candidate medians) immediately after
     ``run_boq_match``."""
-    from datetime import UTC, datetime
     import re
+    from datetime import UTC, datetime
 
     corpus_list: list[dict[str, Any]] = []
     seen_tnd: set[str] = set()
@@ -711,7 +711,7 @@ def _build_price_suggestion_from_result(
                 # number from today's EUR purchasing power. The reverse
                 # direction is the clean statutory peg.
                 rate_in_ccy = (
-                    rate_in_ccy / BGN_PER_EUR * _LEGACY_BGN_INFLATION_UPLIFT
+                    legacy_bgn_to_eur(rate_in_ccy)
                     if project_currency == "EUR"
                     else rate_in_ccy * BGN_PER_EUR
                 )
@@ -870,7 +870,7 @@ def _build_price_suggestion_from_result(
     hooked_norms = sorted({str(nr) for c in canon_members for nr in (c.get("norm_refs") or [])})
     if len(hooked_norms) == 1:
         pools = _sek_pools()
-        cand_unit = str((canon_members[0].get("unit") or "")).strip().lower() if canon_members else ""
+        cand_unit = str(canon_members[0].get("unit") or "").strip().lower() if canon_members else ""
         unit_key = f"{hooked_norms[0]}|{cand_unit}"
         pool = pools.get(unit_key) or pools.get(hooked_norms[0])
         if not pool:
@@ -1588,9 +1588,8 @@ class CostMatchService:
                 "suggested_rate": None,
                 "suggested_currency": "",
             }
-        import time as _t_tele
-
         import os as _os_v2
+        import time as _t_tele
         if _os_v2.environ.get("OE_MATCHER_V2") == "1":
             # V2 semantic lane: deterministic signatures + veto gates over the
             # whole signed corpus. The card's rung becomes the display tier;
@@ -1601,11 +1600,17 @@ class CostMatchService:
 
             pin = _run_bidder(run)
             pin_key = pin["key"] if pin else None
-            pooled = await v2_pool.propose_pooled(description, unit or None, pin_key)
+            # Audit phase 3: this account's catalogs (plus the shared market)
+            # are the only voters; another account's confirmed prices never
+            # enter this cell. None = unrestricted (platform admin / no request).
+            from app.modules.accounts.pricing import allowed_catalog_keys
+
+            allowed = await allowed_catalog_keys(self.session)
+            pooled = await v2_pool.propose_pooled(description, unit or None, pin_key, allowed)
             if pooled is None:
                 await v2_adapter.ensure_loaded()
                 card = await asyncio.to_thread(
-                    v2_adapter.propose, description, unit or None, None, pin_key
+                    v2_adapter.propose, description, unit or None, None, pin_key, allowed
                 )
                 pooled = v2_adapter.card_to_scored(card)
             if pin:
@@ -1711,7 +1716,6 @@ class CostMatchService:
         # option - collapse it so distinct evidence is not pushed out of the
         # kept slots. Same text at a DIFFERENT rate stays: canonical price
         # disagreement must remain visible to the reviewer.
-        from app.modules.costs.matcher import compute_canon_price as _ccp_alt
 
         alt_groups: dict[tuple[str, str, float | None], list[tuple[Candidate, MatchScore]]] = {}
         alt_order: list[tuple[str, str, float | None]] = []
@@ -1739,6 +1743,7 @@ class CostMatchService:
         if len(plausible) < ALTERNATIVES_KEPT:
             import dataclasses
             import re as _re_alt
+
             from app.modules.cost_match.bulgarian import parse_work as _pw_alt
             from app.modules.cost_match.work_catalog import material_covers as _mc_alt
 
@@ -2388,7 +2393,7 @@ class CostMatchService:
                 continue
             cur = (currency or "").strip().upper()
             if cur == "BGN":
-                parsed = parsed / BGN_PER_EUR
+                parsed = legacy_bgn_to_eur(parsed)  # evidence rule (BUGHUNT F25)
             elif cur != "EUR":
                 continue
             day = str(as_of or "")[:10] or str(created or "")[:10]
@@ -2940,13 +2945,18 @@ class CostMatchService:
         # corpus - unpriced is a deliberate verdict (unresolved/diverged), and a
         # weaker second engine must not overwrite it.
         if remaining and _os_tele.environ.get("OE_MATCHER_V2") != "1":
+            from sqlalchemy import or_ as _sa_or
+
+            from app.modules.cost_match.bases import base_clause as _base_clause
             from app.modules.costs.matcher import (
-                canonized_median as _cwicr_med,
-                match_cwicr_items as _cwicr_match,
                 _rate_in_currency,
             )
-            from app.modules.cost_match.bases import base_clause as _base_clause
-            from sqlalchemy import or_ as _sa_or
+            from app.modules.costs.matcher import (
+                canonized_median as _cwicr_med,
+            )
+            from app.modules.costs.matcher import (
+                match_cwicr_items as _cwicr_match,
+            )
 
             # The run's declared bases are the fallback's ceiling too:
             # match_cwicr_items scans the whole catalogue, so a run pinned
@@ -3034,10 +3044,16 @@ class CostMatchService:
                     # never enter the median (canonized stays False).
                     kept_codes = {m.code for m in m_kept}
                     if len(m_kept) < 10:
-                        from app.modules.costs.matcher import (
-                            _desc_tokens as _dt2, _object_stems as _os2, _stem_close as _sc2,
-                        )
                         from app.modules.cost_match.bulgarian import compare_work as _cmp_w3
+                        from app.modules.costs.matcher import (
+                            _desc_tokens as _dt2,
+                        )
+                        from app.modules.costs.matcher import (
+                            _object_stems as _os2,
+                        )
+                        from app.modules.costs.matcher import (
+                            _stem_close as _sc2,
+                        )
                         line_objs: list[str] = []
                         for lo_ in sorted(_os2(eff_d.lower()), key=len):
                             if not any(_sc2(lo_, pv) for pv in line_objs):
@@ -3615,7 +3631,14 @@ class CostMatchService:
         # the position's numbers do not move behind the lock.
         from app.modules.boq.models import BOQ
 
-        boq = await self.session.get(BOQ, position.boq_id)
+        # One column, not the whole bill (hunt 2026-11-23): a cold session.get(BOQ) loads every
+        # position and markup through the selectin relationships.
+        # ``boq`` is a header row (is_locked, project_id) - both are read below.
+        boq = (
+            await self.session.execute(
+                select(BOQ.is_locked, BOQ.project_id).where(BOQ.id == position.boq_id)
+            )
+        ).first()
         if boq is not None and boq.is_locked:
             return
         meta = dict(position.metadata_ or {})
@@ -4021,7 +4044,13 @@ class CostMatchService:
         """The bill, its result-covered positions in order, and the result map."""
         from app.modules.boq.models import BOQ, Position
 
-        boq = await self.session.get(BOQ, boq_id)
+        # Header columns only (hunt 2026-11-23): callers read boq.name; session.get(BOQ) loaded
+        # the whole bill through the selectin relationships per bill card / queue page.
+        boq = (
+            await self.session.execute(
+                select(BOQ.id, BOQ.name, BOQ.project_id, BOQ.is_locked).where(BOQ.id == boq_id)
+            )
+        ).first()
         if boq is None:
             raise LookupError(f"BOQ {boq_id} not found")
         # One IN-fetch across the bill's runs replaces N per-run selects -
@@ -4204,7 +4233,8 @@ class CostMatchService:
         flows through the ordinary per-position path so every applied row
         earns its own audit and corpus-learned evidence.
         """
-        from app.modules.boq.models import BOQ, Position as _PosModel
+        from app.modules.boq.models import BOQ
+        from app.modules.boq.models import Position as _PosModel
         from app.modules.cost_match.bulgarian import is_structural
         from app.modules.cost_match.matcher import _fold_unit_key, normalize_text
         from app.modules.cost_match.work_catalog import canonical_work
@@ -4376,7 +4406,7 @@ class CostMatchService:
         the suggestion never stated. ``terms`` adds clicked word filters on
         top: each term has to show up in the row's searchable text.
         """
-        from sqlalchemy import and_, cast, func, String
+        from sqlalchemy import String, and_, cast, func
         from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
         from app.modules.cost_match.retrieval_bg import quotation_text
@@ -4990,9 +5020,7 @@ class CostMatchService:
         says so explicitly.
         """
         from app.modules.cost_match.bulgarian import is_boilerplate
-        from app.modules.cost_match.matcher import _fold_unit_key
         from app.modules.cost_match.vocab.units_bg import canonical_unit
-        from app.modules.costs.repository import claim_tombstoned, tombstone_blocks_write
 
         decision = (
             await self.session.execute(
@@ -5033,8 +5061,21 @@ class CostMatchService:
                 "a percent unit is a markup coefficient, never a corpus price"
             )
 
+        # Promotion target (audit phase 3): a PLATFORM admin promotes to the
+        # shared market base (catalog None); anyone else - account admins
+        # included - promotes into the account's own catalog. "Потвърди"
+        # confirms for the account, not for the DB.
+        from app.modules.accounts.pricing import account_price_catalog_id
+        from app.modules.accounts.scope import is_platform_admin_request
+
+        _target_catalog = (
+            None
+            if is_platform_admin_request()
+            else await account_price_catalog_id(self.session, currency=str(decision.decided_currency or "EUR"))
+        )
         return await self._mint_operator_price_claim(
             code=f"OPR-M-{result.id}",
+            catalog_id=_target_catalog,
             description=description,
             unit=unit,
             rate=Decimal(str(rate)),
@@ -5057,6 +5098,19 @@ class CostMatchService:
             },
         )
 
+    async def _mint_claim_in_savepoint(self, **kwargs: Any) -> dict[str, Any]:
+        """``_mint_operator_price_claim`` inside a SAVEPOINT (hunt 2026-11-23).
+
+        Per-line learn loops catch a failed mint and ``continue``. Without a savepoint a
+        DB-level failure (deadlock, gate refusal) leaves the shared session in a failed
+        transaction - every later line then dies with PendingRollbackError and the whole
+        confirm job fails (log: 170 PendingRollbackError lines, confirm job 2026-11-17 05:47).
+        The savepoint rolls back only the failed mint; a success is released into the outer
+        transaction unchanged.
+        """
+        async with self.session.begin_nested():
+            return await self._mint_operator_price_claim(**kwargs)
+
     async def _mint_operator_price_claim(
         self,
         *,
@@ -5067,8 +5121,14 @@ class CostMatchService:
         currency: str,
         region: str,
         metadata: dict[str, Any],
+        catalog_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """Mint one ``operator_pricelist`` corpus row - the shared writer.
+
+        ``catalog_id`` (audit phase 3, operator ruling "Потвърди confirms for
+        the account, not for the DB"): the account's own catalog for every
+        learned / confirmed price; ``None`` ONLY for a platform admin's
+        explicit promotion to the shared market base.
 
         One code path for every lane that turns an operator price into
         corpus evidence (explicit promotion, learn-on-ruling): same-claim
@@ -5079,13 +5139,13 @@ class CostMatchService:
         fail a ruling over a claim catch it.
         """
         from app.modules.cost_match.hash_lane import hash_lane_signature
+        from app.modules.cost_match.matcher import _fold_unit_key
         from app.modules.cost_match.retrieval_bg import (
-            signature_for_text,
             sig_terms_for_work,
+            signature_for_text,
             sync_sig_terms,
         )
         from app.modules.costs.corpus_gate import corpus_write_armed
-        from app.modules.cost_match.matcher import _fold_unit_key
         from app.modules.costs.repository import claim_tombstoned, tombstone_blocks_write
 
         # Read-only evidence scans first (no arming needed for reads), then
@@ -5202,7 +5262,7 @@ class CostMatchService:
             components=[],
             tags=[],
             region=region,
-            catalog_id=None,
+            catalog_id=catalog_id,
             is_active=True,
             metadata_={
                 **metadata,
@@ -5262,6 +5322,7 @@ class CostMatchService:
                         "item_id": str(new_item.id),
                         "currency": currency,
                         "source": "operator_pricelist",
+                        "catalog_id": str(catalog_id) if catalog_id else None,
                     },
                 )
             v2_pool.shutdown_pool()
@@ -5322,8 +5383,15 @@ class CostMatchService:
             ) or str(decision.decided_unit or result.source_unit or "").strip()
             if not unit or unit.rstrip(".").lower() == "%":
                 return None
-            outcome = await self._mint_operator_price_claim(
+            # The ruling is the ACCOUNT's evidence: mint into its own catalog.
+            from app.modules.accounts.pricing import account_price_catalog_id
+
+            _account_catalog = await account_price_catalog_id(
+                self.session, currency=str(decision.decided_currency or "EUR")
+            )
+            outcome = await self._mint_claim_in_savepoint(
                 code=f"OPR-L-{decision.id}",
+                catalog_id=_account_catalog,
                 description=description,
                 unit=unit,
                 rate=Decimal(str(rate)),
@@ -5986,8 +6054,13 @@ class CostMatchService:
                 continue
             code = f"OPR-L-P{position.id}-v{int(position.version or 0)}"
             try:
-                outcome = await self._mint_operator_price_claim(
+                # Bulk-confirm learning is the account's evidence too.
+                from app.modules.accounts.pricing import account_price_catalog_id
+
+                _account_catalog = await account_price_catalog_id(self.session)
+                outcome = await self._mint_claim_in_savepoint(
                     code=code,
+                    catalog_id=_account_catalog,
                     description=description,
                     unit=unit,
                     rate=rate,

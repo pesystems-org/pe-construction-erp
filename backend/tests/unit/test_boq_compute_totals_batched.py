@@ -215,7 +215,8 @@ async def test_fx_resolved_once_and_positions_batched(session, monkeypatch):
     Counts the data-access calls compute_boq_totals makes. The fixed code
     resolves FX in ONE batched ``_resolve_project_fx_for_projects`` lookup for
     every distinct project (never one ``_resolve_project_fx_by_project`` per
-    project) and loads positions in ONE batched ``list_all_for_boqs`` call.
+    project) and loads positions in ONE batched ``list_rollup_rows_for_boqs`` call (the lean
+    projection that replaced ``list_all_for_boqs`` on this path, hunt 2026-11-23).
     The original per-BOQ loop instead called the per-BOQ
     ``_resolve_project_fx`` and ``list_all_for_boq`` once each PER BOQ and
     never touched the batched helpers - so these assertions fail on it.
@@ -234,7 +235,7 @@ async def test_fx_resolved_once_and_positions_batched(session, monkeypatch):
     orig_fx_batched = service._resolve_project_fx_for_projects
     orig_fx_by_project = service._resolve_project_fx_by_project
     orig_fx_by_boq = service._resolve_project_fx
-    orig_pos_batched = service.position_repo.list_all_for_boqs
+    orig_pos_batched = service.position_repo.list_rollup_rows_for_boqs
     orig_pos_per_boq = service.position_repo.list_all_for_boq
 
     async def spy_fx_batched(project_ids):
@@ -260,7 +261,7 @@ async def test_fx_resolved_once_and_positions_batched(session, monkeypatch):
     monkeypatch.setattr(service, "_resolve_project_fx_for_projects", spy_fx_batched)
     monkeypatch.setattr(service, "_resolve_project_fx_by_project", spy_fx_by_project)
     monkeypatch.setattr(service, "_resolve_project_fx", spy_fx_by_boq)
-    monkeypatch.setattr(service.position_repo, "list_all_for_boqs", spy_pos_batched)
+    monkeypatch.setattr(service.position_repo, "list_rollup_rows_for_boqs", spy_pos_batched)
     monkeypatch.setattr(service.position_repo, "list_all_for_boq", spy_pos_per_boq)
 
     await service.compute_boq_totals([boq1_id, boq2_id])

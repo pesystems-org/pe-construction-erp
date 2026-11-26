@@ -32,7 +32,9 @@ def helpers():
     namespace = dict(vars(matcher))
     namespace.update({'Decimal': Decimal, 'InvalidOperation': InvalidOperation, 'uuid': uuid,
                       'BGN_PER_EUR': Decimal('1.95583'), '_CONFIDENCE_PLACES': Decimal('0.0001'),
-                      'TIER_UNMATCHED': 'unmatched'})
+                      'TIER_UNMATCHED': 'unmatched',
+                      # the real shared evidence rule (F25), not a copy
+                      'legacy_bgn_to_eur': __import__('app.modules.costs.currency', fromlist=['x']).legacy_bgn_to_eur})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
     return namespace
 
@@ -72,7 +74,8 @@ def test_lev_to_euro_keeps_unconverted_quotation(helpers):
     quote.currency = 'BGN'
     quote.rate = '19.5583'
     candidate = helpers['_to_candidate'](quote, 'bg')
-    assert Decimal(candidate.payload['unit_rate']) == Decimal('10')
+    # 19.5583 BGN / 1.95583 * 1.3 = 13 EUR - legacy-BGN evidence rule (F25, ruling 2026-10-27).
+    assert abs(Decimal(candidate.payload['unit_rate']) - Decimal('13')) < Decimal('0.0000001')
     assert candidate.payload['currency'] == 'EUR'
     assert candidate.payload['quotation_rate'] == '19.5583'
     assert candidate.payload['quotation_currency'] == 'BGN'
@@ -86,6 +89,21 @@ def test_bg_consolidation_cannot_erase_conflicting_price_evidence(helpers):
     assert len(set(keys)) == 2
     # Same wording at the same rate is ONE observation - one echo key.
     assert keys[0] == keys[2] != keys[1]
+
+
+def test_same_quote_key_fallback_path_in_real_module():
+    # The AST fixture execs ``_same_quote_key`` inside ``vars(matcher)`` -
+    # and matcher.py imports ``re``, so the harness namespace silently
+    # supplies what the real service.py module lacked: a module-level
+    # ``import re``. An empty or punctuation-only description routed to the
+    # ``re.sub`` fallback and crashed with NameError in production while
+    # every test above stayed green. This test exercises the real module.
+    from app.modules.cost_match.service import _same_quote_key
+    assert _same_quote_key('', 'm2', '1.5')[0] == ''
+    assert _same_quote_key(None, 'м', '3.0')[0] == ''
+    assert _same_quote_key('...---...', 'm', '2.0')[0] == ' '
+    # rival-bid separation is intact on the fallback path too
+    assert _same_quote_key('', 'm2', '1.5') != _same_quote_key('', 'm2', '9.9')
 
 
 @pytest.mark.parametrize('description', ['Ф20', 'Ф25', 'Ø50'])

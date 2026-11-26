@@ -325,7 +325,10 @@ class TestCensusVocabulary:
         assert "trace" in parse_work("Трасиране на тръбопровод").operations
         assert "clean" in parse_work("Дезинфекция на помещения").operations
         assert "connect" in parse_work("Подсъединяване на помпа").operations
-        assert "haul" in parse_work("Натоварване на отпадъци").operations
+        # Loading is its own priced op since the 2026-11-23 vocab round (BUGHUNT F6):
+        # "Натоварване на транспорт с багер" and "Превоз ... км" are separate bill positions.
+        assert "load" in parse_work("Натоварване на отпадъци").operations
+        assert "haul" in parse_work("Извозване на отпадъци").operations
         assert "reinforce" in parse_work("Укрепване на склон").operations
         assert "install" in parse_work("Оформяне на стъпала").operations
 

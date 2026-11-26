@@ -37,3 +37,9 @@ if not os.environ.get("DATABASE_URL", "").strip():
     # must not stop it when a test exercises the app lifespan.
     embedded_pg.retain()
     atexit.register(lambda: embedded_pg.shutdown(force=True))
+
+# Same refusal as tests/conftest.py (audit F13): whatever DATABASE_URL names
+# now, it must not be a live data dir. See tests/_live_db_guard.py.
+from tests._live_db_guard import refuse_live_database as _refuse_live_database  # noqa: E402
+
+_refuse_live_database()

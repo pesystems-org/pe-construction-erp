@@ -225,14 +225,12 @@ export { GanttChart } from './Gantt';
 export type { GanttProps, GanttActivity } from './Gantt';
 export type { ViewMode as GanttViewMode } from './Gantt';
 
-export { BIMViewer, DisciplineToggle } from './BIMViewer';
-export type { BIMViewerProps, BIMViewMode } from './BIMViewer';
+// BIMViewer / DisciplineToggle / MiniGeometryPreview are imported by direct path only - re-exporting
+// them here made the app shell (App.tsx imports this barrel) load three.js on every page (hunt 2026-11-23).
 
 export { ViewInBIMButton } from './ViewInBIMButton';
 export type { ViewInBIMButtonProps } from './ViewInBIMButton';
 
-export { MiniGeometryPreview } from './MiniGeometryPreview';
-export type { MiniGeometryPreviewProps } from './MiniGeometryPreview';
 
 export { ContactSearchInput } from './ContactSearchInput';
 

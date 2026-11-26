@@ -37,6 +37,7 @@ Endpoints:
 """
 
 import asyncio
+import hmac
 import logging
 import os
 import uuid
@@ -497,11 +498,54 @@ def _catalog_ops_key() -> str:
     key_file = os.getenv("OE_CATALOG_OPS_KEY_FILE", "").strip()
     if key_file:
         try:
-            return Path(key_file).read_text(encoding="utf-8").strip()
+            key = Path(key_file).read_text(encoding="utf-8").strip()
         except OSError:
             logger.warning("OE_CATALOG_OPS_KEY_FILE unreadable: %s", key_file)
             return ""
-    return os.getenv("OE_CATALOG_OPS_KEY", "").strip()
+    else:
+        key = os.getenv("OE_CATALOG_OPS_KEY", "").strip()
+    _warn_once_if_short(key)
+    return key
+
+
+# Minimum length for a configured ops key. Below this a key is a password
+# somebody typed, not a secret somebody generated; the gate still works, but
+# the operator is told once per process so the finding does not stay silent.
+CATALOG_OPS_KEY_MIN_LENGTH = 32
+_SHORT_KEY_WARNED = False
+
+
+def _warn_once_if_short(key: str) -> None:
+    global _SHORT_KEY_WARNED
+    if _SHORT_KEY_WARNED or not key or len(key) >= CATALOG_OPS_KEY_MIN_LENGTH:
+        return
+    _SHORT_KEY_WARNED = True
+    # Length only, never the value - the log may leave the host.
+    logger.warning(
+        "Catalog ops key is %d characters; generate one of at least %d "
+        '(python -c "import secrets; print(secrets.token_urlsafe(48))") and '
+        "write it to OE_CATALOG_OPS_KEY_FILE.",
+        len(key),
+        CATALOG_OPS_KEY_MIN_LENGTH,
+    )
+
+
+def catalog_ops_key_matches(presented: str | None, expected: str) -> bool:
+    """Constant-time check of a presented header against the configured key.
+
+    ``hmac.compare_digest`` so the comparison takes the same time for a key
+    that is wrong in its first byte and one that is wrong in its last - the
+    plain ``!=`` this replaced short-circuits on the first mismatch, which
+    lets a caller learn the key one byte at a time from response timing.
+    Every other shared-secret gate in the tree (desktop shutdown token,
+    qa-reset confirm token, portal / field-diary tokens, inbound-capture
+    signatures) already compares this way; this was the one outlier.
+    """
+    if not expected:
+        return True  # gate off: nothing configured
+    if presented is None:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
 async def require_catalog_ops_key(
@@ -510,13 +554,13 @@ async def require_catalog_ops_key(
     """Gate destructive catalogue writes behind an ops key.
 
     No key configured -> no gate (dev/test installs unchanged). Configured
-    -> the ``X-Catalog-Ops-Key`` header must match exactly or 403. This
-    keeps the one-click region reseed and the bulk price multiplier away
-    from accounts that legitimately hold ``catalog.create`` via the EDITOR
-    role (the default role for a normal user).
+    -> the ``X-Catalog-Ops-Key`` header must match (constant-time) or 403.
+    This keeps the one-click region reseed and the bulk price multiplier
+    away from accounts that legitimately hold ``catalog.create`` via the
+    EDITOR role (the default role for a normal user).
     """
     expected = _catalog_ops_key()
-    if expected and x_catalog_ops_key != expected:
+    if not catalog_ops_key_matches(x_catalog_ops_key, expected):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Catalog write locked: a valid ops key is required.",

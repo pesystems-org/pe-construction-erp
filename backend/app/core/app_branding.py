@@ -106,6 +106,21 @@ def sanitise(data: Any) -> dict[str, Any]:
 _branding_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 
 
+def _account_overlay() -> dict[str, Any] | None:
+    """The current account's stored brand, or ``None`` (use the file).
+
+    Lazy import, never raises: this module is stdlib-light on purpose and
+    must keep working when the accounts module is not importable (scripts).
+    """
+    try:
+        from app.modules.accounts.settings import SETTING_BRANDING, account_setting
+
+        value = account_setting(SETTING_BRANDING)
+    except Exception:  # noqa: BLE001 - the file is always a valid fallback
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _forget_branding(data_dir: Path | None) -> None:
     """Drop any cached parse of the branding file.
 
@@ -123,6 +138,11 @@ def read_branding(data_dir: Path | None = None) -> dict[str, Any]:
     multi-megabyte logo data URL while still reflecting an admin update promptly.
     A fresh ``dict`` is returned each call so callers can never mutate the cache.
     """
+    # Audit phase 4: a request under an account reads the account's brand
+    # first; the platform file below is what every account inherits.
+    overlay = _account_overlay()
+    if overlay is not None:
+        return sanitise(overlay)
     path = branding_path(data_dir)
     key = str(path)
     try:

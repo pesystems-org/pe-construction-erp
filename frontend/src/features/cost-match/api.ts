@@ -442,6 +442,37 @@ export async function getActiveBoqMatchJob(boqId: string): Promise<BoqMatchJob |
   }
 }
 
+
+/** Sleep that ends early on abort, and waits while the tab is hidden (hunt 2026-11-23: job
+ * polls kept running after the user left the page and stacked up on every return). */
+export async function pollSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  const abortErr = () => new DOMException('Polling stopped', 'AbortError');
+  if (signal?.aborted) throw abortErr();
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortErr());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  while (typeof document !== 'undefined' && document.hidden) {
+    if (signal?.aborted) throw abortErr();
+    await new Promise<void>((resolve) => {
+      const onVis = () => {
+        document.removeEventListener('visibilitychange', onVis);
+        signal?.removeEventListener('abort', onVis);
+        resolve();
+      };
+      document.addEventListener('visibilitychange', onVis);
+      signal?.addEventListener('abort', onVis, { once: true });
+    });
+  }
+  if (signal?.aborted) throw abortErr();
+}
 /**
  * Poll one match job to completion. `onProgress` fires on every poll with the
  * latest job state so callers can render `lines_done / lines_total`.
@@ -453,12 +484,14 @@ export async function pollBoqMatchJob(
     pollMs = 3000,
     timeoutMs = 45 * 60 * 1000,
     onProgress,
-  }: { pollMs?: number; timeoutMs?: number; onProgress?: (job: BoqMatchJob) => void } = {},
+    signal,
+  }: { pollMs?: number; timeoutMs?: number; onProgress?: (job: BoqMatchJob) => void; signal?: AbortSignal } = {},
 ): Promise<BoqMatchRunResponse> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    await new Promise((r) => setTimeout(r, pollMs));
+    await pollSleep(pollMs, signal);
     const state = await getBoqMatchJob(boqId, jobId);
+    if (signal?.aborted) throw new DOMException('Polling stopped', 'AbortError');
     onProgress?.(state);
     if (state.status === 'done' && state.result) return state.result;
     if (state.status === 'failed') throw new Error(state.error || 'Corpus match failed');
@@ -575,12 +608,14 @@ export async function pollWebVerifyJob(
     pollMs = 3000,
     timeoutMs = 90 * 60 * 1000,
     onProgress,
-  }: { pollMs?: number; timeoutMs?: number; onProgress?: (job: WebVerifyJob) => void } = {},
+    signal,
+  }: { pollMs?: number; timeoutMs?: number; onProgress?: (job: WebVerifyJob) => void; signal?: AbortSignal } = {},
 ): Promise<WebVerifyJob['result']> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    await new Promise((r) => setTimeout(r, pollMs));
+    await pollSleep(pollMs, signal);
     const state = await getWebVerifyJob(runId, jobId);
+    if (signal?.aborted) throw new DOMException('Polling stopped', 'AbortError');
     onProgress?.(state);
     if (state.status === 'done') return state.result;
     if (state.status === 'failed') throw new Error(state.error || 'Web verify failed');

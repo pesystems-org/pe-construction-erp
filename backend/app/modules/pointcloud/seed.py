@@ -321,6 +321,7 @@ async def _seed_project(
     project_id: uuid.UUID,
     owner_id: uuid.UUID,
     ordinal: int,
+    account_id: uuid.UUID | None = None,
 ) -> dict[str, int]:
     """Seed one project's scan register. Returns per-entity counts."""
     empty = {"projects": 0, "scans": 0, "registrations": 0, "bytes_written": 0}
@@ -340,10 +341,11 @@ async def _seed_project(
     rng = _rng_for(project_id)
     slot = ordinal % len(_REGISTER_SIZES)
     size = _REGISTER_SIZES[slot] + (ordinal // len(_REGISTER_SIZES)) * _SIZE_SPAN
-    # The tenant boundary is the project owner - the same resolution the
-    # service does at register time, so a seeded scan is scoped like an
-    # uploaded one and the tenant-scoped list query finds it.
-    tenant_id = owner_id
+    # The tenant boundary is the project's ACCOUNT (audit F14) - what the
+    # request-path writer is stamped with, so a seeded scan is scoped like
+    # an uploaded one and the account-scoped list query finds it. The
+    # owner id is the pre-accounts fallback for a project without one.
+    tenant_id = account_id if account_id is not None else owner_id
     design_target = await _design_target(session, project_id)
 
     counts = {"projects": 1, "scans": 0, "registrations": 0, "bytes_written": 0}
@@ -513,9 +515,13 @@ async def seed_pointcloud_demo(
     # storage, on their next upgrade. Demo projects are marked, so read the
     # marker. Emptiness stays on top of this as the idempotency guard.
     rows = (
-        await session.execute(select(Project.id, Project.owner_id, Project.metadata_).where(Project.id.in_(ids)))
+        await session.execute(
+            select(Project.id, Project.owner_id, Project.tenant_id, Project.metadata_).where(Project.id.in_(ids))
+        )
     ).all()
-    owners: dict[uuid.UUID, Any] = {pid: owner for pid, owner, meta in rows if _is_demo_project(meta)}
+    owners: dict[uuid.UUID, Any] = {
+        pid: (owner, account) for pid, owner, account, meta in rows if _is_demo_project(meta)
+    }
     # Filtering before the enumerate keeps the ordinal dense, so the register
     # size a project draws never depends on how many projects that are not
     # being seeded happen to sort ahead of it.
@@ -530,7 +536,7 @@ async def seed_pointcloud_demo(
     logger.info("Point cloud demo seed: %d demo project(s) to fill", len(ids))
 
     for ordinal, project_id in enumerate(ids):
-        owner_id = owners[project_id]
+        owner_id, account_id = owners[project_id]
         try:
             # A SAVEPOINT per project, so one project that cannot be seeded
             # costs only its own rows. Catching the exception is not enough on
@@ -538,7 +544,7 @@ async def seed_pointcloud_demo(
             # every later project would then fail on a poisoned session rather
             # than on anything wrong with itself.
             async with session.begin_nested():
-                counts = await _seed_project(session, project_id, owner_id, ordinal)
+                counts = await _seed_project(session, project_id, owner_id, ordinal, account_id=account_id)
         except Exception:
             logger.warning("Point cloud demo seed skipped for project=%s (non-fatal)", project_id, exc_info=True)
             continue

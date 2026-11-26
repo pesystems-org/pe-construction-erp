@@ -22,7 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from app.modules.cost_match.gate import _CROSS_DIM_FAMILIES, gate
+from app.modules.cost_match.gate import _CROSS_DIM_FAMILIES, admits_cell_key, gate
 from app.modules.cost_match.sign import Signature
 
 
@@ -187,8 +187,33 @@ class SignatureIndex:
 
 
 def voters_in(q_sig: Signature, rows: Iterable[CorpusRow]) -> list[CorpusRow]:
-    """The rows that survive the gate - the voter cell."""
-    return [row for row in rows if gate(q_sig, row.sig).in_cell]
+    """The rows that survive the gate - the voter cell.
+
+    Same admission as ``gate(q_sig, row.sig).in_cell`` per row, computed cheaper
+    (perf, 2026-11-23): a recall hands ~5,500 rows per line but only ~3,400
+    distinct signatures, and gate() is a pure function of the two signatures -
+    so each distinct signature is gated once. Before that, rows whose
+    (family, op-class, unit-class) key already fails the key-only stages
+    (gate.admits_cell_key) are dropped once per key, never per row. Order of
+    the returned rows is the recall order, unchanged.
+    """
+    key_ok: dict[tuple, bool] = {}
+    verdict: dict[Signature, bool] = {}
+    out: list[CorpusRow] = []
+    for row in rows:
+        sig = row.sig
+        key = (sig.object_family, sig.op_class, sig.unit_class)
+        ok = key_ok.get(key)
+        if ok is None:
+            ok = key_ok[key] = admits_cell_key(q_sig, sig)
+        if not ok:
+            continue
+        admitted = verdict.get(sig)
+        if admitted is None:
+            admitted = verdict[sig] = gate(q_sig, sig).in_cell
+        if admitted:
+            out.append(row)
+    return out
 
 
 def pricing_voters(voters: Iterable[CorpusRow], q_text: str | None = None) -> list[CorpusRow]:
