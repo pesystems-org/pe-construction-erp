@@ -97,6 +97,12 @@ class _SubprocessRecorder:
         self.create_output_files = create_output_files
 
     def __call__(self, args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        # What is recorded and asserted on is the argv the CONVERTER receives.
+        # On Windows the app starts it through ddc_guard.exe, which passes its
+        # own tail to the converter verbatim, so the guard is not part of it.
+        args = list(args)
+        if args and Path(str(args[0])).name.lower() == "ddc_guard.exe":
+            args = args[1:]
         self.calls.append(list(args))
         if len(args) < 3:
             raise RuntimeError(f"Unexpected subprocess.run shape: {args!r}")

@@ -4,7 +4,7 @@ import { Suspense, lazy, useState, useCallback, useEffect, useLayoutEffect, useC
 import { Routes, Route, Navigate, Outlet, useLocation, useParams } from 'react-router-dom';
 import { AppLayout } from './layout';
 import { DashboardPage } from '@/features/dashboard';
-import { LoginPage, RegisterPage, ForgotPasswordPage, AuthedHome } from '@/features/auth';
+import { LoginPage, RegisterPage, ForgotPasswordPage, AcceptInvitePage, AuthedHome } from '@/features/auth';
 import { ProjectsPage, CreateProjectPage, ProjectDetailPage, ProjectSettingsPage } from '@/features/projects';
 // Import the lightweight BOQ pages from their source modules directly,
 // NOT via the `@/features/boq` barrel.  The barrel re-exports
@@ -1172,6 +1172,8 @@ export default function App() {
         <Route path="/register" element={isAuthenticated ? <AuthedHome /> : <RegisterPage />} />
         <Route path="/auth/oidc/callback" element={<Suspense fallback={<LoadingScreen />}><OidcCallbackPage /></Suspense>} />
         <Route path="/forgot-password" element={isAuthenticated ? <AuthedHome /> : <ForgotPasswordPage />} />
+        {/* Team invitation link (public): join an account with a name and password. */}
+        <Route path="/invite/:token" element={<AcceptInvitePage />} />
 
         {/* Onboarding — full-screen, no layout */}
         <Route path="/onboarding" element={

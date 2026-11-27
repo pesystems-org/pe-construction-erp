@@ -42,7 +42,7 @@ class ChatSession(Base):
         index=True,
     )
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )
@@ -182,7 +182,7 @@ class ChatAction(Base):
         index=True,
     )
     message_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     requested_by: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
     action_type: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(

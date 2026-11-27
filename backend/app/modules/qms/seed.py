@@ -40,14 +40,17 @@ def _now_iso() -> str:
 async def seed_qms(
     session: AsyncSession,
     *,
-    project_id: uuid.UUID | None = None,
+    project_id: uuid.UUID,
 ) -> dict[str, object]:
-    """Insert a complete demo dataset for QMS.
+    """Insert a complete demo dataset for QMS into an existing project.
+
+    The project is required: every row here carries ``project_id`` with a key
+    to ``oe_projects_project``, so an invented id is refused by the database
+    (it used to mint rows for a project that never existed).
 
     Returns a small dict of created IDs the caller can use to verify
     or roll back.
     """
-    project_id = project_id or uuid.uuid4()
 
     # 1) ITP plan + items
     plan = ITPPlan(

@@ -30,7 +30,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit_log import get_activity_for_entity
 from app.modules.rfq_bidding.schemas import BidCreate, RFQCreate
 from app.modules.rfq_bidding.service import RFQService
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
+
+# Every row here keys ``project_id`` to the project table (v74/v76); the
+# ``session`` fixture creates this project so the rows can name it.
+PROJECT_ID = uuid.uuid4()
 
 
 @pytest_asyncio.fixture
@@ -42,6 +46,7 @@ async def session() -> AsyncSession:
     tests.
     """
     async with transactional_session() as s:
+        await ensure_project(s, PROJECT_ID)
         yield s
 
 
@@ -65,7 +70,7 @@ def _make_rfq_create(project_id: uuid.UUID) -> RFQCreate:
 async def test_full_workflow_create_submit_award_audit(session: AsyncSession) -> None:
     """End-to-end: create RFQ → issue → submit bid → award → audit row."""
     service = RFQService(session)
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     actor_id = str(uuid.uuid4())
 
     # 1. Create RFQ (draft)
@@ -174,7 +179,7 @@ def test_currency_code_normalises_case() -> None:
 @pytest.mark.asyncio
 async def test_cannot_submit_bid_against_draft_rfq(session: AsyncSession) -> None:
     service = RFQService(session)
-    rfq = await service.create_rfq(_make_rfq_create(uuid.uuid4()))
+    rfq = await service.create_rfq(_make_rfq_create(PROJECT_ID))
     rfq_id = rfq.id
     assert rfq.status == "draft"
 
@@ -192,7 +197,7 @@ async def test_cannot_submit_bid_against_draft_rfq(session: AsyncSession) -> Non
 @pytest.mark.asyncio
 async def test_cannot_submit_bid_against_awarded_rfq(session: AsyncSession) -> None:
     service = RFQService(session)
-    rfq = await service.create_rfq(_make_rfq_create(uuid.uuid4()))
+    rfq = await service.create_rfq(_make_rfq_create(PROJECT_ID))
     rfq_id = rfq.id
     await service.issue_rfq(rfq_id, actor_id=str(uuid.uuid4()))
     first_bid = await service.submit_bid(
@@ -220,7 +225,7 @@ async def test_cannot_submit_bid_against_awarded_rfq(session: AsyncSession) -> N
 @pytest.mark.asyncio
 async def test_cannot_double_award(session: AsyncSession) -> None:
     service = RFQService(session)
-    rfq = await service.create_rfq(_make_rfq_create(uuid.uuid4()))
+    rfq = await service.create_rfq(_make_rfq_create(PROJECT_ID))
     rfq_id = rfq.id
     await service.issue_rfq(rfq_id, actor_id=str(uuid.uuid4()))
     b1 = await service.submit_bid(
@@ -244,7 +249,7 @@ async def test_cannot_double_award(session: AsyncSession) -> None:
 async def test_editor_cannot_award(session: AsyncSession) -> None:
     """A user with role='editor' must NOT be able to award (FSM contract)."""
     service = RFQService(session)
-    rfq = await service.create_rfq(_make_rfq_create(uuid.uuid4()))
+    rfq = await service.create_rfq(_make_rfq_create(PROJECT_ID))
     rfq_id = rfq.id
     await service.issue_rfq(rfq_id, actor_id=str(uuid.uuid4()))
     bid = await service.submit_bid(
@@ -259,7 +264,7 @@ async def test_editor_cannot_award(session: AsyncSession) -> None:
 @pytest.mark.asyncio
 async def test_admin_role_can_award(session: AsyncSession) -> None:
     service = RFQService(session)
-    rfq = await service.create_rfq(_make_rfq_create(uuid.uuid4()))
+    rfq = await service.create_rfq(_make_rfq_create(PROJECT_ID))
     rfq_id = rfq.id
     await service.issue_rfq(rfq_id, actor_id=str(uuid.uuid4()))
     bid = await service.submit_bid(

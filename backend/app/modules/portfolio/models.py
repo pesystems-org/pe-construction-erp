@@ -79,7 +79,7 @@ class PortfolioMembership(Base):
         index=True,
     )
     # Plain GUID (no cross-module FK to oe_projects_project), per precedent.
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False)
     metadata_: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         "metadata",
         JSON,

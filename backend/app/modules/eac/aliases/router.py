@@ -161,11 +161,17 @@ def _check_vth(value: str | None) -> None:
 
 
 async def _resolve_tenant_id(session: AsyncSession, user_id: str) -> uuid.UUID:
-    """Resolve the current user's tenant.
+    """The owner key alias rows are written and filtered by.
 
     Mirrors the helper used by :mod:`app.modules.eac.router` so this
-    file isn't coupled to its private implementation.
+    file isn't coupled to its private implementation: the caller's account
+    under a request, the user's own id outside one.
     """
+    from app.modules.accounts.scope import current_account_id
+
+    account = current_account_id()
+    if account is not None:
+        return account
     try:
         from app.modules.users.models import User
 

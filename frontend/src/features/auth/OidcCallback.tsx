@@ -8,7 +8,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
-import { useAuthStore } from '@/stores/useAuthStore';
+import { COOKIE_AUTH_HEADERS, useAuthStore } from '@/stores/useAuthStore';
 
 export function OidcCallback() {
   const [searchParams] = useSearchParams();
@@ -32,7 +32,7 @@ export function OidcCallback() {
 
     fetch('/api/v1/users/auth/oidc/callback/', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...COOKIE_AUTH_HEADERS },
       body: JSON.stringify({
         code,
         redirect_uri: `${window.location.origin}/auth/oidc/callback`,
@@ -46,7 +46,7 @@ export function OidcCallback() {
         return res.json();
       })
       .then((data) => {
-        setTokens(data.access_token, data.refresh_token);
+        setTokens(data.access_token, data.refresh_token, true);
         navigate('/', { replace: true });
       })
       .catch((err) => {

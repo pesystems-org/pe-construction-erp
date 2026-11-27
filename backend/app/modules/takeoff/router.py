@@ -844,14 +844,18 @@ def _linux_converter_self_test(converter_id: str, bin_path: Path) -> None:
     import subprocess
 
     try:
-        from app.modules.boq.cad_import import _converter_subprocess_env
+        from app.modules.boq.cad_import import _converter_subprocess_env, _guarded_converter_argv
 
         env = _converter_subprocess_env(bin_path)
     except Exception:  # noqa: BLE001 - diagnostics must never break the install
         env = None
+
+        def _guarded_converter_argv(args: list[str]) -> list[str]:
+            return args
+
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-            [str(bin_path), "--version"],
+            _guarded_converter_argv([str(bin_path), "--version"]),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -911,6 +915,7 @@ def _apt_install_local_debs(deb_files: list[str], binary_name: str, *, timeout: 
     import subprocess
 
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    # not-a-converter: apt-get installs the packages; no DDC engine runs here
     proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
         ["apt-get", "install", "-y", "--no-install-recommends", *deb_files],
         stdout=subprocess.PIPE,

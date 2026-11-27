@@ -109,13 +109,24 @@ router.include_router(_aliases_router)
 
 
 async def _resolve_tenant_id(session: AsyncSession, user_id: str) -> uuid.UUID:
-    """Resolve the tenant for the current user.
+    """The owner key EAC rows are written and filtered by.
 
-    W0.4 (RLS) hasn't shipped yet; until then, each user is treated as
-    its own single-row tenant. This shim keeps tests deterministic and
-    is replaced when the tenant table lands.
+    Under a request this is the caller's ACCOUNT - the value the account
+    guard stamps on a new row and refuses to see contradicted
+    (``accounts.scope``). Until 2026-11-27 this looked for a ``tenant_id`` on
+    the User row, which users do not have, and so always answered with the
+    user's own id: for an ordinary user every create ended in 500 ("refusing
+    to write ... for another account"), and for the platform admin every list
+    came back empty, because the stored rows are keyed by the account.
+    Outside a request (a service driven directly, background work) no account
+    is bound and the user's own id is the key, as before.
     """
+    from app.modules.accounts.scope import current_account_id
     from app.modules.users.models import User
+
+    account = current_account_id()
+    if account is not None:
+        return account
 
     try:
         user_uuid = uuid.UUID(user_id)

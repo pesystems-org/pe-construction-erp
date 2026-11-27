@@ -252,12 +252,12 @@ class Opportunity(Base):
     # always created & edited through the Contacts module, never duplicated
     # here.
     primary_contact_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
-    # Link to a delivery Project (``oe_projects_project``). Plain UUID for
-    # the same reason as primary_contact_id - the ORM stays unaware so unit
-    # fixtures that never load the Projects module don't trip
-    # NoReferencedTableError. A won deal references the project it spawned;
-    # an open deal can be pre-linked to a tender/estimate project.
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    # Link to a delivery Project (``oe_projects_project``), ON DELETE CASCADE
+    # since v74/v76 (the app's project purge deletes the deal either way; the
+    # test schema is built from the full model set, so the key resolves).
+    # A won deal references the project it spawned; an open deal can be
+    # pre-linked to a tender/estimate project.
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     competitor_names: Mapped[list] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=list, server_default="[]"
     )

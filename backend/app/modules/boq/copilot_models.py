@@ -76,7 +76,7 @@ class PositionCopilotMessage(Base):
     # exists so the BOQ -> project ownership check can run straight off a
     # copilot row (and for per-BOQ audit listing).
     boq_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Structured action proposals (assistant turns). Generic JSON for SQLite

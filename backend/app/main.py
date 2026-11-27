@@ -5735,6 +5735,14 @@ def create_app() -> FastAPI:
         if not _fast_startup:
             asyncio.create_task(_risk_escalation_sweeper())
 
+        # Storage limitation (GDPR Art. 5(1)(e)): blank the IP address and
+        # browser name on activity-log rows past the retention window, daily.
+        # This is the only thing that runs the prune - see core/audit_prune.py.
+        if not _fast_startup:
+            from app.core.audit_prune import pii_prune_loop
+
+            asyncio.create_task(pii_prune_loop())
+
         _section("Ready")
         # Friendly multi-line ready banner. The CLI (`openestimate serve`)
         # exposes OE_CLI_HOST / OE_CLI_PORT / OE_CLI_DATA_DIR so we can show

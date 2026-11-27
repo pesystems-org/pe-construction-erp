@@ -46,7 +46,15 @@ async def seed_supplier_catalogs(
     Returns a summary dict with row counts inserted per entity. Existing
     vendors / catalog items (matched by code/sku) are skipped silently.
     """
-    project_id = project_id or uuid.uuid4()
+    # The warehouse, requisitions, orders, receipts and invoices belong to a
+    # project, and every one of those tables keys ``project_id`` to the project
+    # table. Without a real project nothing is seeded - not even the vendors,
+    # because vendor V001 is the marker that skips this seed later, and a call
+    # that does name a project must then still be able to fill it. (This used to
+    # invent ``uuid4()`` and write documents for a project that never existed.)
+    if project_id is None:
+        logger.info("supplier_catalogs seed skipped: no project to seed into")
+        return {"skipped": 1}
     counts: dict[str, int] = {}
 
     # Idempotency guard. This seed inserts vendors with fixed codes

@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { Button, Input, LogoWithText, CountryFlag } from '@/shared/ui';
 import { SUPPORTED_LANGUAGES, getLanguageByCode } from '@/app/i18n';
-import { useAuthStore } from '@/stores/useAuthStore';
+import { COOKIE_AUTH_HEADERS, useAuthStore } from '@/stores/useAuthStore';
 import { AuthBackground } from './AuthBackground';
 
 export function RegisterPage() {
@@ -133,13 +133,13 @@ export function RegisterPage() {
 
       const loginRes = await fetch('/api/v1/users/auth/login/', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...COOKIE_AUTH_HEADERS },
         body: JSON.stringify({ email, password }),
       });
 
       if (loginRes.ok) {
         const data = await loginRes.json();
-        setTokens(data.access_token, data.refresh_token);
+        setTokens(data.access_token, data.refresh_token, false, email);
         navigate('/');
       } else {
         navigate('/login');

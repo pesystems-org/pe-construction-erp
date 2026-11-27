@@ -10,7 +10,7 @@ Tables:
 
 import uuid
 
-from sqlalchemy import JSON, Boolean, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import GUID, Base
@@ -27,7 +27,7 @@ class KPISnapshot(Base):
     __tablename__ = "oe_reporting_kpi_snapshot"
     __table_args__ = (UniqueConstraint("project_id", "snapshot_date", name="uq_kpi_project_date"),)
 
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     snapshot_date: Mapped[str] = mapped_column(String(40), nullable=False)  # ISO date
 
     # Earned Value indicators
@@ -182,7 +182,7 @@ class GeneratedReport(Base):
 
     __tablename__ = "oe_reporting_generated"
 
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     template_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
         nullable=True,

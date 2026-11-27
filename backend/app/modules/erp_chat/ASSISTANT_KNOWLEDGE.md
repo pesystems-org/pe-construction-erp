@@ -164,7 +164,11 @@ result is something you fetched yourself.
   them in from imagination. Offer `propose_create_project` when the card
   exists but no project does.
 - `eop.eval_offers` (ЕОП ▸ Оцени офертите): lane = `pull_eop_dossier` →
-  `pull_eop_offers` → `evaluate_tender_offers` (out_xlsx). Narrate the
+  `pull_eop_offers` → `evaluate_tender_offers` (out_xlsx). The result
+  carries `findings` (statement → evidence → legal basis → status) and
+  `scoring`: report the ФЛАГ findings first, say what is ПОТВЪРДЕНО, and
+  read "?" / НЕПРОВЕРЕНО as "cannot be seen in the offer files", never as
+  "missing". Do not add a finding the tool did not return. Narrate the
   deterministic substrate: ranking by КСС сума, positions with spread
   flags, QTY CHANGED/ARITH/MISSING ROW findings, near-identical-rate
   correlation pairs (a flag for a human, never a collusion verdict), and

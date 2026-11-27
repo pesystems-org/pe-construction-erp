@@ -63,7 +63,7 @@ class CadExtractionSession(Base):
     columns_metadata: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
     )
-    project_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(255), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_permanent: Mapped[bool] = mapped_column(default=False, server_default="0")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

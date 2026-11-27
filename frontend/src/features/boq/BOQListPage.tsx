@@ -12,7 +12,7 @@ import {
 import { Card, Badge, EmptyState, Skeleton, Button, Breadcrumb, FileTypeChips, DismissibleInfo, IntroRichText, RecoveryCard, ConfirmDialog } from '@/shared/ui';
 import { PageHeader } from '@/shared/ui/PageHeader';
 import { DateDisplay } from '@/shared/ui/DateDisplay';
-import { apiGet } from '@/shared/lib/api';
+import { apiGet, ApiError } from '@/shared/lib/api';
 import { fetchProjectList } from '@/shared/lib/projectList';
 import { fmtCompact, fmtNumber, fmtPercent } from '@/shared/lib/formatters';
 import { useNameCollator } from '@/shared/lib/collator';
@@ -489,7 +489,11 @@ export function BOQListPage() {
     };
   }, [searchParams, navigate, setSearchParams]);
 
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // The bills a confirmation is open for: one (a row's trash can) or several
+  // (the ticked ones). One dialog and one routine serve both.
+  const [confirmDeleteIds, setConfirmDeleteIds] = useState<string[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [deleteRun, setDeleteRun] = useState<{ done: number; total: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState(() => {
     try {
@@ -681,6 +685,8 @@ export function BOQListPage() {
   // may go on showing it, the stat cards included, once the list is known to
   // be out of date, so the page reads no data at all while the query is in error.
   const allBoqs = boqError ? undefined : boqData?.rows;
+  const allBoqsRef = useRef(allBoqs);
+  allBoqsRef.current = allBoqs;
   const skippedProjects = useMemo(() => {
     const ids = boqError ? [] : (boqData?.skippedProjectIds ?? []);
     return ids.map((id) => ({ id, name: scopedProjects?.find((p) => p.id === id)?.name || id }));
@@ -759,6 +765,36 @@ export function BOQListPage() {
     page * ITEMS_PER_PAGE,
   );
 
+  /* ── Selection (delete several at once) ───────────────────────────── */
+
+  // Only bills that still exist count as ticked: one that left the register
+  // (deleted here or elsewhere) drops out of the selection with it.
+  const selectedBoqs = useMemo(
+    () => (allBoqs ?? []).filter((b) => selectedIds.has(b.id)),
+    [allBoqs, selectedIds],
+  );
+  const pageIds = paginatedBoqs.map((b) => b.id);
+  const someOnPageSelected = pageIds.some((id) => selectedIds.has(id));
+  const allOnPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+  const toggleSelected = (id: string) =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const toggleAllOnPage = () =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (pageIds.every((id) => next.has(id))) for (const id of pageIds) next.delete(id);
+      else for (const id of pageIds) next.add(id);
+      return next;
+    });
+  const confirmNames = (confirmDeleteIds ?? []).map(
+    (id) => (allBoqs ?? []).find((b) => b.id === id)?.name ?? '',
+  );
+
+
   /* ── Stats ────────────────────────────────────────────────────────── */
 
   // Stats are computed from the SAME filtered set the list below renders, so
@@ -821,18 +857,82 @@ export function BOQListPage() {
     },
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (boqId: string) => boqApi.deleteBoq(boqId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['all-boqs'] });
-      setConfirmDeleteId(null);
-      addToast({ type: 'success', title: t('boq.deleted', { defaultValue: 'BOQ deleted' }) });
+  // Deleting one bill or several is the same routine.
+  //
+  // A deleted bill leaves the cached register the moment its DELETE answers.
+  // The page used to only invalidate the register and wait for it to be read
+  // again - the slowest read in the module - and for that long the row still
+  // offered its trash can: deleting bills quickly sent a second DELETE for a
+  // bill that was already gone, and the 404 was reported as a failed deletion.
+  const runDelete = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      const names = new Map((allBoqsRef.current ?? []).map((b) => [b.id, b.name]));
+      setDeleteRun({ done: 0, total: ids.length });
+      // A register read already under way was started before these deletions
+      // and would put the rows back when it answers.
+      await queryClient.cancelQueries({ queryKey: ['all-boqs'] });
+      const gone: string[] = [];
+      const failed: { id: string; reason: string }[] = [];
+      for (const id of ids) {
+        let removed = false;
+        try {
+          await boqApi.deleteBoq(id);
+          removed = true;
+        } catch (e) {
+          // Already gone is the state that was asked for: another tab, another
+          // user, or a second click on a row that had not left the screen yet.
+          if (e instanceof ApiError && e.status === 404) removed = true;
+          else failed.push({ id, reason: e instanceof Error ? e.message : String(e) });
+        }
+        if (removed) {
+          gone.push(id);
+          queryClient.setQueriesData<{ rows: BOQWithProject[]; skippedProjectIds: string[] }>(
+            { queryKey: ['all-boqs'] },
+            (old) => (old ? { ...old, rows: old.rows.filter((r) => r.id !== id) } : old),
+          );
+        }
+        setDeleteRun({ done: gone.length + failed.length, total: ids.length });
+      }
+      // What could not be deleted stays ticked, so it is easy to see and retry.
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of gone) next.delete(id);
+        return next;
+      });
+      setConfirmDeleteIds(null);
+      setDeleteRun(null);
+      void queryClient.invalidateQueries({ queryKey: ['all-boqs'] });
+
+      if (gone.length === 1 && ids.length === 1) {
+        addToast({ type: 'success', title: t('boq.deleted', { defaultValue: 'BOQ deleted' }) });
+      } else if (gone.length > 0) {
+        addToast({
+          type: 'success',
+          title: t('boq.bulk_deleted', { defaultValue: '{{count}} bills deleted', count: gone.length }),
+        });
+      }
+      if (failed.length > 0) {
+        const lines = failed
+          .slice(0, 3)
+          .map((f) => `"${names.get(f.id) ?? f.id}": ${f.reason}`)
+          .join(' · ');
+        addToast({
+          type: 'error',
+          title:
+            ids.length === 1
+              ? t('boq.delete_failed', { defaultValue: 'Failed to delete' })
+              : t('boq.bulk_delete_partial', {
+                  defaultValue: '{{failed}} of {{total}} could not be deleted',
+                  failed: failed.length,
+                  total: ids.length,
+                }),
+          message: failed.length > 3 ? `${lines} …` : lines,
+        });
+      }
     },
-    onError: (e: Error) => {
-      setConfirmDeleteId(null);
-      addToast({ type: 'error', title: t('boq.delete_failed', { defaultValue: 'Failed to delete' }), message: e.message });
-    },
-  });
+    [queryClient, addToast, t],
+  );
 
   const handleSort = useCallback((field: SortField) => {
     if (sortField === field) {
@@ -1249,11 +1349,49 @@ export function BOQListPage() {
         />
       ) : (
         <div className="space-y-6">
+          {selectedBoqs.length > 0 && (
+            <div
+              data-testid="boq-bulk-bar"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-light bg-surface-secondary px-4 py-2.5"
+            >
+              <span className="text-sm font-medium text-content-primary">
+                {t('boq.selected_count', { defaultValue: '{{count}} selected', count: selectedBoqs.length })}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())}>
+                  {t('boq.clear_selection', { defaultValue: 'Clear selection' })}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-testid="boq-bulk-delete"
+                  icon={<Trash2 size={14} />}
+                  onClick={() => setConfirmDeleteIds(selectedBoqs.map((b) => b.id))}
+                >
+                  {t('boq.delete_selected', { defaultValue: 'Delete selected' })}
+                </Button>
+              </div>
+            </div>
+          )}
           {viewMode === 'table' ? (
           /* ── Compact table view ──────────────────────────────────── */
           <div className="rounded-xl border border-border-light bg-surface-primary overflow-hidden">
             {/* Header row */}
             <div className="hidden sm:flex items-center gap-2 px-4 py-2.5 text-2xs font-semibold uppercase tracking-wider text-content-tertiary border-b border-border-light bg-surface-secondary/50">
+              <span className="flex w-5 shrink-0 items-center justify-center">
+                <input
+                  type="checkbox"
+                  data-testid="boq-select-all"
+                  className="h-3.5 w-3.5 cursor-pointer rounded border-border accent-oe-blue"
+                  aria-label={t('boq.select_all_on_page', { defaultValue: 'Select all on this page' })}
+                  title={t('boq.select_all_on_page', { defaultValue: 'Select all on this page' })}
+                  checked={allOnPageSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someOnPageSelected && !allOnPageSelected;
+                  }}
+                  onChange={toggleAllOnPage}
+                />
+              </span>
               <span className="w-5 shrink-0" />
               <span className="flex-1 min-w-0">{t('boq.name', { defaultValue: 'Name' })}</span>
               <span className="w-36 shrink-0 hidden md:block">{t('boq.project', { defaultValue: 'Project' })}</span>
@@ -1285,6 +1423,22 @@ export function BOQListPage() {
                   }
                 }}
               >
+                {/* Tick to act on several bills at once. Clicks and keys stay
+                    here: the row itself opens the bill on click, Enter and Space. */}
+                <span
+                  className="flex w-5 shrink-0 items-center justify-center"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 cursor-pointer rounded border-border accent-oe-blue"
+                    aria-label={t('boq.select_bill', { defaultValue: 'Select {{name}}', name: boq.name })}
+                    checked={selectedIds.has(boq.id)}
+                    onChange={() => toggleSelected(boq.id)}
+                  />
+                </span>
+
                 {/* Status dot */}
                 <span className="hidden sm:flex w-5 shrink-0 items-center justify-center">
                   <span className={`h-2 w-2 rounded-full ${
@@ -1349,7 +1503,7 @@ export function BOQListPage() {
                     <Copy size={13} />
                   </button>
                   <button
-                    onClick={() => setConfirmDeleteId(boq.id)}
+                    onClick={() => setConfirmDeleteIds([boq.id])}
                     className="flex h-7 w-7 items-center justify-center rounded-md text-content-tertiary hover:text-semantic-error hover:bg-semantic-error-bg transition-all"
                     title={t('common.delete')}
                   >
@@ -1390,7 +1544,22 @@ export function BOQListPage() {
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-oe-blue-subtle text-oe-blue-text">
                     <Table2 size={18} strokeWidth={1.75} />
                   </div>
-                  <Badge variant={statusVariant(boq.status)} size="sm" dot>{statusLabel(boq.status)}</Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge variant={statusVariant(boq.status)} size="sm" dot>{statusLabel(boq.status)}</Badge>
+                    <span
+                      className="flex items-center"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 cursor-pointer rounded border-border accent-oe-blue"
+                        aria-label={t('boq.select_bill', { defaultValue: 'Select {{name}}', name: boq.name })}
+                        checked={selectedIds.has(boq.id)}
+                        onChange={() => toggleSelected(boq.id)}
+                      />
+                    </span>
+                  </div>
                 </div>
 
                 <div>
@@ -1482,7 +1651,7 @@ export function BOQListPage() {
                       </button>
 
                       <button
-                        onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(boq.id); }}
+                        onClick={(e) => { e.stopPropagation(); setConfirmDeleteIds([boq.id]); }}
                         className="flex h-7 w-7 items-center justify-center rounded-md text-content-tertiary hover:text-semantic-error hover:bg-semantic-error-bg transition-all"
                         title={t('common.delete')}
                       >
@@ -1597,22 +1766,47 @@ export function BOQListPage() {
       />
 
       {/* Delete confirmation — one modal for both list and card view. The
-          trash icon only sets confirmDeleteId; the list view previously had
+          trash can and the "Delete selected" bar only set confirmDeleteIds; the list view previously had
           no consumer for it, so deleting from the rows did nothing. */}
       <ConfirmDialog
-        open={confirmDeleteId !== null}
+        open={confirmDeleteIds !== null}
         variant="danger"
-        title={t('boq.delete_title', { defaultValue: 'Delete this bill?' })}
-        message={t('boq.delete_confirm_msg', {
-          defaultValue: '"{{name}}" and all its positions will be permanently removed.',
-          name: paginatedBoqs.find((b) => b.id === confirmDeleteId)?.name ?? '',
-        })}
-        confirmLabel={t('common.delete')}
-        loading={deleteMutation.isPending}
+        title={
+          confirmNames.length > 1
+            ? t('boq.bulk_delete_title', { defaultValue: 'Delete {{count}} bills?', count: confirmNames.length })
+            : t('boq.delete_title', { defaultValue: 'Delete this bill?' })
+        }
+        message={
+          confirmNames.length > 1
+            ? t('boq.bulk_delete_confirm_msg', {
+                defaultValue: '{{names}} and all their positions will be permanently removed.',
+                names:
+                  confirmNames.slice(0, 5).map((n) => `"${n}"`).join(', ') +
+                  (confirmNames.length > 5
+                    ? ` ${t('boq.and_more', { defaultValue: 'and {{count}} more', count: confirmNames.length - 5 })}`
+                    : ''),
+              })
+            : t('boq.delete_confirm_msg', {
+                defaultValue: '"{{name}}" and all its positions will be permanently removed.',
+                name: confirmNames[0] ?? '',
+              })
+        }
+        confirmLabel={
+          deleteRun && deleteRun.total > 1
+            ? t('boq.deleting_progress', {
+                defaultValue: 'Deleting {{done}}/{{total}}…',
+                done: deleteRun.done,
+                total: deleteRun.total,
+              })
+            : t('common.delete')
+        }
+        loading={deleteRun !== null}
         onConfirm={() => {
-          if (confirmDeleteId) deleteMutation.mutate(confirmDeleteId);
+          if (confirmDeleteIds && !deleteRun) void runDelete(confirmDeleteIds);
         }}
-        onCancel={() => setConfirmDeleteId(null)}
+        onCancel={() => {
+          if (!deleteRun) setConfirmDeleteIds(null);
+        }}
       />
     </div>
   );

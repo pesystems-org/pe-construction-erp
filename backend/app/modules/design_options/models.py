@@ -104,7 +104,7 @@ class DesignOption(Base):
     # Denormalised copy of the owning set's project for direct IDOR-safe scoping
     # of option reads. Plain GUID (no ForeignKey) - the project link lives on the
     # set; this copy only exists to avoid a join on every option query.
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 

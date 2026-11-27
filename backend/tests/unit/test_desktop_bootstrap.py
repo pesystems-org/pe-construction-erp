@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests._pg import transactional_session
@@ -188,6 +188,10 @@ class _FakeRequest:
     """Minimal stand-in for fastapi.Request for the loopback guard test."""
 
     def __init__(self, host: str | None = "127.0.0.1") -> None:
+        # No ``X-OE-Cookie-Auth`` header: the route answers with the JSON token
+        # pair, exactly as it does for a non-browser client.
+        self.headers: dict[str, str] = {}
+        self.cookies: dict[str, str] = {}
         self.client = _FakeClient() if host is not None else None
         if host is not None:
             self.client.host = host
@@ -206,6 +210,7 @@ async def test_bootstrap_403_when_desktop_mode_off(
     with pytest.raises(HTTPException) as exc:
         await users_router.desktop_bootstrap(
             request=_FakeRequest("127.0.0.1"),
+            response=Response(),
             service=_service(session),
         )
     assert exc.value.status_code == 403
@@ -231,6 +236,7 @@ async def test_bootstrap_403_when_real_user_exists_and_no_owner(
     with pytest.raises(HTTPException) as exc:
         await users_router.desktop_bootstrap(
             request=_FakeRequest("127.0.0.1"),
+            response=Response(),
             service=_service(session),
         )
     assert exc.value.status_code == 403
@@ -250,6 +256,7 @@ async def test_bootstrap_403_when_not_loopback(
     with pytest.raises(HTTPException) as exc:
         await users_router.desktop_bootstrap(
             request=_FakeRequest("203.0.113.7"),
+            response=Response(),
             service=_service(session),
         )
     assert exc.value.status_code == 403
@@ -278,6 +285,7 @@ async def test_bootstrap_allowed_after_owner_even_with_real_user(
 
     tokens = await users_router.desktop_bootstrap(
         request=_FakeRequest("127.0.0.1"),
+        response=Response(),
         service=_service(session),
     )
     assert tokens.access_token

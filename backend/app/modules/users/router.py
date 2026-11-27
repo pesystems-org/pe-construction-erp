@@ -37,7 +37,7 @@ Endpoints:
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
 
 from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS
@@ -254,11 +254,20 @@ class DemoLoginRequest(BaseModel):
 _DEMO_EMAIL_WHITELIST: frozenset[str] = DEMO_ACCOUNT_EMAILS
 
 
+from app.modules.users.session_cookie import (  # noqa: E402 - kept beside the routes that use it
+    REFRESH_COOKIE,
+    _REFRESH_COOKIE_PATH,
+    _browser_session,
+    _refresh_token_from,
+)
+
+
 @router.post("/auth/demo-login/", response_model=TokenResponse)
 @router.post("/auth/demo-login", response_model=TokenResponse, include_in_schema=False)
 async def demo_login(
     data: DemoLoginRequest,
     request: Request,
+    response: Response,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
     """Issue tokens for a seeded demo account without a password check.
@@ -321,7 +330,7 @@ async def demo_login(
             headers={"Retry-After": "60"},
         )
 
-    return await service.demo_login(email)
+    return _browser_session(request, response, await service.demo_login(email), remember=False)
 
 
 # ── Admin: public demo-login switch ─────────────────────────────────────────
@@ -405,6 +414,7 @@ async def put_demo_login_setting(body: DemoLoginSettingUpdate) -> DemoLoginSetti
 async def login(
     data: LoginRequest,
     request: Request,
+    response: Response,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
     """Authenticate and receive JWT tokens.
@@ -419,17 +429,42 @@ async def login(
             detail="Too many login attempts. Please wait a minute and try again.",
             headers={"Retry-After": "60"},
         )
-    return await service.login(data)
+    return _browser_session(request, response, await service.login(data), data.remember)
 
 
 @router.post("/auth/refresh/", response_model=TokenResponse)
 @router.post("/auth/refresh", response_model=TokenResponse, include_in_schema=False)
 async def refresh(
-    data: RefreshRequest,
+    request: Request,
+    response: Response,
+    data: RefreshRequest | None = None,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
-    """Refresh access token using a refresh token."""
-    return await service.refresh_tokens(data.refresh_token)
+    """Refresh the access token: from the body token, or a cookie-mode browser's cookie."""
+    token = _refresh_token_from(request, data)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="No refresh token")
+    tokens = await service.refresh_tokens(token)
+    return _browser_session(request, response, tokens, data.remember if data is not None else None)
+
+
+@router.post("/auth/logout/", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
+async def logout(
+    request: Request,
+    response: Response,
+    data: RefreshRequest | None = None,
+    service: UserService = Depends(_get_service),
+) -> None:
+    """End this session on the server and clear the browser cookie.
+
+    Before this route a sign-out only forgot the tokens in the browser; the
+    session stayed valid until it expired. Always 204, whatever was sent.
+    """
+    token = _refresh_token_from(request, data)
+    if token:
+        await service.end_session_for_refresh_token(token)
+    response.delete_cookie(REFRESH_COOKIE, path=_REFRESH_COOKIE_PATH)
 
 
 # ── OIDC / Keycloak authentication ─────────────────────────────────────────
@@ -507,6 +542,7 @@ async def oidc_config() -> dict:
 @router.post("/auth/oidc/callback/", response_model=TokenResponse)
 async def oidc_callback(
     request: Request,
+    response: Response,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
     """Exchange an OIDC authorization code for local JWT tokens.
@@ -589,7 +625,7 @@ async def oidc_callback(
                 role_from_groups = mapped
                 break
 
-    return await service.oidc_login(
+    tokens = await service.oidc_login(
         oidc_sub=sub,
         oidc_issuer=s.oidc_issuer_url,
         email=email,
@@ -597,6 +633,7 @@ async def oidc_callback(
         auto_create=s.oidc_auto_create_users,
         role_from_groups=role_from_groups,
     )
+    return _browser_session(request, response, tokens, remember=True)
 
 
 # ── Desktop first-run / bootstrap ───────────────────────────────────────────
@@ -660,6 +697,7 @@ async def first_run(
 @desktop_auth_router.post("/desktop-bootstrap", response_model=TokenResponse, include_in_schema=False)
 async def desktop_bootstrap(
     request: Request,
+    response: Response,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
     """Auto-provision / re-authenticate the local desktop workspace owner.
@@ -694,7 +732,7 @@ async def desktop_bootstrap(
             detail="Desktop bootstrap is not allowed: this workspace already has registered users.",
         )
 
-    return await service.desktop_bootstrap()
+    return _browser_session(request, response, await service.desktop_bootstrap(), remember=True)
 
 
 @router.post("/auth/forgot-password/", response_model=ForgotPasswordResponse)
@@ -797,6 +835,8 @@ async def update_me(
 async def change_password(
     data: ChangePasswordRequest,
     user_id: CurrentUserId,
+    request: Request,
+    response: Response,
     service: UserService = Depends(_get_service),
 ) -> TokenResponse:
     """Change current user's password and return fresh JWT tokens.
@@ -805,7 +845,10 @@ async def change_password(
     (via ``password_changed_at``).  The response contains a new token
     pair so the client can stay authenticated without a forced re-login.
     """
-    return await service.change_password(uuid.UUID(user_id), data)
+    # The old cookie dies with the password watermark: re-issue it, keeping the
+    # browser's remember choice (a persistent cookie came with the request iff remembered).
+    remembered = request.headers.get("x-oe-remember", "").strip() == "1"
+    return _browser_session(request, response, await service.change_password(uuid.UUID(user_id), data), remembered)
 
 
 @router.get("/me/sessions/", response_model=SessionListResponse)

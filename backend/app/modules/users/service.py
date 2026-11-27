@@ -423,6 +423,26 @@ class UserService:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def end_session_for_refresh_token(self, refresh_token: str) -> bool:
+        """Revoke the session a refresh token belongs to (logout). Quiet on bad input.
+
+        Returns whether a session was revoked. An invalid, expired or foreign
+        token simply ends nothing: logout must always succeed for the caller.
+        """
+        from jose import JWTError
+
+        try:
+            payload = jwt.decode(refresh_token, self.settings.jwt_secret, algorithms=[self.settings.jwt_algorithm])
+        except JWTError:
+            return False
+        if payload.get("type") != "refresh" or not payload.get("sub") or not payload.get("sid"):
+            return False
+        try:
+            await self.revoke_session(uuid.UUID(str(payload["sub"])), str(payload["sid"]))
+        except HTTPException:
+            return False
+        return True
+
     async def revoke_session(self, user_id: uuid.UUID, sid: str) -> None:
         """End one session, leaving every other session of this user alive.
 
@@ -1248,8 +1268,35 @@ class UserService:
 
     # ── User management ────────────────────────────────────────────────
 
+    @staticmethod
+    def _caller_account() -> uuid.UUID | None:
+        """The account a request is bound to, unless it is a platform admin's (sees all).
+
+        ``None`` outside a request (background work) and for platform admins:
+        no narrowing. Users are a platform table the ORM account filter does not
+        touch, so the user directory narrows itself (security audit 2026-11-27:
+        any account admin could list, edit and erase every user on the install).
+        """
+        from app.modules.accounts.scope import current_scope
+
+        scope = current_scope()
+        if scope is None or scope.is_platform_admin or scope.account_id is None:
+            return None
+        return scope.account_id
+
+    async def assert_visible_to_caller(self, user_id: uuid.UUID) -> None:
+        """404 for a user outside the caller's account (same answer as a missing one)."""
+        account = self._caller_account()
+        if account is None:
+            return
+        from app.modules.accounts.service import account_id_for_user
+
+        if await account_id_for_user(self.session, user_id) != account:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
     async def get_user(self, user_id: uuid.UUID) -> User:
-        """Get user by ID. Raises 404 if not found."""
+        """Get user by ID. Raises 404 if not found or outside the caller's account."""
+        await self.assert_visible_to_caller(user_id)
         user = await self.user_repo.get_by_id(user_id)
         if user is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -1261,6 +1308,7 @@ class UserService:
         If ``role`` is being changed, a dedicated audit log entry is written so
         privilege escalation / demotion is always traceable (RBAC audit gap fix).
         """
+        await self.assert_visible_to_caller(user_id)
         # Capture old role before overwriting so the audit row has before/after.
         old_role: str | None = None
         new_role: str | None = None
@@ -1360,8 +1408,10 @@ class UserService:
         limit: int = 50,
         is_active: bool | None = None,
     ) -> tuple[list[User], int]:
-        """List users with pagination."""
-        return await self.user_repo.list_all(offset=offset, limit=limit, is_active=is_active)
+        """List users with pagination - the caller's account only (platform admins: all)."""
+        return await self.user_repo.list_all(
+            offset=offset, limit=limit, is_active=is_active, account_id=self._caller_account()
+        )
 
     # ── Self-service erasure (GDPR Art. 17) ────────────────────────────
 
@@ -1431,7 +1481,9 @@ class UserService:
 
         # ── Tenant safety: never orphan the workspace ───────────────────
         if user.role == "admin":
-            other_admins = await self.user_repo.count_active_admins(exclude_id=user_id)
+            other_admins = await self.user_repo.count_active_admins(
+                exclude_id=user_id, account_id=self._caller_account()
+            )
             if other_admins == 0:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1551,7 +1603,9 @@ class UserService:
 
         # Never orphan the workspace by removing its last administrator.
         if user.role == "admin":
-            other_admins = await self.user_repo.count_active_admins(exclude_id=user_id)
+            other_admins = await self.user_repo.count_active_admins(
+                exclude_id=user_id, account_id=self._caller_account()
+            )
             if other_admins == 0:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,

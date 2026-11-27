@@ -70,7 +70,7 @@ class RFQ(Base):
     __tablename__ = "oe_rfq_rfq"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

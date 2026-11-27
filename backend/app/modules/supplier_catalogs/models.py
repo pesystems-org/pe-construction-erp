@@ -270,7 +270,7 @@ class PurchaseRequisition(Base):
     __tablename__ = "oe_supplier_catalogs_pr"
 
     number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     requested_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     requested_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     needed_by: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -354,7 +354,7 @@ class SupplierPurchaseOrder(Base):
         nullable=False,
         index=True,
     )
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     contract_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     pr_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
@@ -706,7 +706,7 @@ class Warehouse(Base):
 
     code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     manager_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -849,7 +849,7 @@ class StockMovement(Base):
     reference_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reference_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     batch_lot: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     performed_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     performed_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

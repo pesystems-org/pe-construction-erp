@@ -58,7 +58,7 @@ class ITPPlan(Base):
     __tablename__ = "oe_qms_itp_plan"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -145,7 +145,7 @@ class QMSInspection(Base):
         index=True,
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -304,7 +304,7 @@ class QMSNCR(Base):
     __tablename__ = "oe_qms_ncr"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -388,7 +388,7 @@ class QMSPunchItem(Base):
     __tablename__ = "oe_qms_punch_item"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -428,7 +428,7 @@ class QMSAudit(Base):
     __tablename__ = "oe_qms_audit"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -596,7 +596,7 @@ class QMSCalibration(Base):
     __tablename__ = "oe_qms_calibration"
 
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )

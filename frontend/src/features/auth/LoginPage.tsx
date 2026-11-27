@@ -13,7 +13,7 @@ import {
   Sun, Moon, Monitor,
 } from 'lucide-react';
 import { Button, Input, Logo, LogoWithText, CountryFlag } from '@/shared/ui';
-import { useAuthStore } from '@/stores/useAuthStore';
+import { COOKIE_AUTH_HEADERS, useAuthStore } from '@/stores/useAuthStore';
 import { useBrandingStore } from '@/stores/useBrandingStore';
 import { BrandingEditorModal } from '@/app/layout/CustomBranding';
 import { extractErrorMessageFromBody } from '@/shared/lib/api';
@@ -123,8 +123,9 @@ export function LoginPage() {
   // the login form before the bootstrap effect runs.
   const [bootstrapping, setBootstrapping] = useState(() => {
     if (typeof window === 'undefined') return false;
-    const stored =
-      localStorage.getItem('oe_access_token') || sessionStorage.getItem('oe_access_token');
+    // Tokens no longer live in storage (refresh cookie + in-memory access
+    // token): a signed-in hint is the remembered email of this browser.
+    const stored = useAuthStore.getState().isAuthenticated || Boolean(localStorage.getItem('oe_user_email'));
     const manual = sessionStorage.getItem('oe_manual_login');
     return shouldQueryFirstRun(isTauri, Boolean(stored), manual);
   });
@@ -194,7 +195,7 @@ export function LoginPage() {
 
         const bootRes = await fetch('/api/v1/auth/desktop-bootstrap', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...COOKIE_AUTH_HEADERS },
         });
         if (!bootRes.ok) throw new Error('desktop bootstrap failed');
         const data = (await bootRes.json()) as {
@@ -258,8 +259,8 @@ export function LoginPage() {
     try {
       const res = await fetch('/api/v1/users/auth/login/', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        headers: { 'Content-Type': 'application/json', ...COOKIE_AUTH_HEADERS },
+        body: JSON.stringify({ email, password, remember: rememberMe }),
       });
       if (!res.ok) {
         // A proxy answering 502 for a backend that is down is a response, not
@@ -319,7 +320,7 @@ export function LoginPage() {
       // production. The demo block is also hidden entirely in that config.
       const res = await fetch('/api/v1/users/auth/demo-login/', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...COOKIE_AUTH_HEADERS },
         body: JSON.stringify({ email: demoEmail }),
       });
 

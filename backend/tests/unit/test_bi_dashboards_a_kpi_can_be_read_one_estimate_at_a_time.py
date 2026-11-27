@@ -263,11 +263,17 @@ class TestAStoredValueCarriesItsEstimate:
         indexed = {ix.name for ix in KPIValue.__table__.indexes}
         assert "ix_oe_bi_dashboards_kpi_value_boq_id" in indexed
 
-    def test_no_foreign_key_the_way_project_id_has_none(self) -> None:
+    def test_no_key_to_the_estimate_and_a_cascading_one_to_the_project(self) -> None:
         # This module is a read-only consumer of oe_boq. A FK here would make
         # deleting an estimate depend on a reporting table.
         assert not KPIValue.__table__.columns["boq_id"].foreign_keys
-        assert not KPIValue.__table__.columns["project_id"].foreign_keys
+        # ``project_id`` has had a key since v74/v76, and it cascades, so the
+        # same promise holds for projects: deleting one never waits on, or is
+        # refused by, a reporting table. Its readings go with it instead of
+        # turning into NULL-project rows, which here mean portfolio figures.
+        (fk,) = KPIValue.__table__.columns["project_id"].foreign_keys
+        assert fk.target_fullname == "oe_projects_project.id"
+        assert fk.ondelete == "CASCADE"
 
 
 class TestAProjectTrendDoesNotAbsorbItsEstimates:

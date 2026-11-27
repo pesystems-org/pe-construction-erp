@@ -147,6 +147,15 @@ async def add_project_member(
     user = (await session.execute(select(User).where(User.id == data.user_id))).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    # Team accounts (2026-11-27): only people of the project's own account can
+    # join its team. A user of another account answers like a missing one.
+    from app.modules.accounts.scope import current_scope
+    from app.modules.accounts.service import account_id_for_user
+
+    scope = current_scope()
+    if scope is not None and not scope.is_platform_admin and scope.account_id is not None:
+        if await account_id_for_user(session, user.id) != scope.account_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     # Inactive (deactivated / soft-deleted) users must never be re-added
     # to a project - they can't log in anyway, and silently adding them
     # creates dangling membership rows the admin UI then has to clean up.

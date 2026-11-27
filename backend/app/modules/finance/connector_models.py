@@ -37,7 +37,7 @@ class AccountingConnectorConfig(Base):
         UniqueConstraint("project_id", "name", name="uq_connector_proj_name"),
     )
 
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     connector_type: Mapped[str] = mapped_column(String(50), nullable=False)
     # What this config is allowed to do: "push" | "pull" | "both".
@@ -92,7 +92,7 @@ class SyncLog(Base):
         index=True,
     )
     # Denormalised for fast project-scoped log queries.
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     direction: Mapped[str] = mapped_column(String(20), nullable=False)  # push | pull | both
     trigger: Mapped[str] = mapped_column(String(20), nullable=False)  # manual | event | scheduled
     triggered_by_event: Mapped[str | None] = mapped_column(String(80), nullable=True)

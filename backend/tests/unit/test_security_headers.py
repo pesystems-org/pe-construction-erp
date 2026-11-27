@@ -67,9 +67,13 @@ def test_csp_header_present_and_has_key_directives(client: TestClient) -> None:
     # must allow those schemes (otherwise it falls back to default-src 'self').
     assert "frame-src 'self' blob: data:" in csp
 
-    # Confirm we still allow the analytics hosts the SPA uses.
-    # If anyone tightens CSP they should update this test too.
-    assert "https://www.googletagmanager.com" in csp
+    # No inline script and no third-party script host (audit 2026-11-27): the SPA
+    # loads one same-origin module entry; the analytics hosts were used by nothing.
+    script_src = next(d for d in csp.split(";") if d.strip().startswith("script-src "))
+    assert "'unsafe-inline'" not in script_src and "'unsafe-eval'" not in script_src
+    script_src_elem = next(d for d in csp.split(";") if d.strip().startswith("script-src-elem "))
+    assert "'unsafe-inline'" not in script_src_elem
+    assert "googletagmanager" not in csp and "google-analytics" not in csp
 
     # The app serves its own typefaces from /assets/vendor/fonts/, so no font
     # host belongs in this policy at all. These used to sit on style-src,

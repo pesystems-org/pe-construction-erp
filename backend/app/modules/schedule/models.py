@@ -365,7 +365,7 @@ class ScheduleBaseline(Base):
         index=True,
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -402,7 +402,7 @@ class ProgressUpdate(Base):
     __tablename__ = "oe_schedule_progress"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

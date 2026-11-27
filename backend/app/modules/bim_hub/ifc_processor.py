@@ -438,6 +438,7 @@ def _try_cad2data(ifc_path: Path, output_dir: Path, *, conversion_depth: str = "
         from app.modules.boq.cad_import import (
             ConverterUnavailableError,
             _converter_subprocess_env,
+            _guarded_converter_argv,
             detect_converter_capabilities,
             ensure_converter,
             parse_cad_excel,
@@ -609,8 +610,11 @@ def _try_cad2data(ifc_path: Path, output_dir: Path, *, conversion_depth: str = "
                 rebuild the args list and call again without re-implementing
                 the cwd/timeout/stdin plumbing."""
                 logger.debug("DDC call: %s", args_list)
+                # Through ddc_guard: a bare *Exporter.exe opens the vendor's
+                # "go to the full version" page in the user's browser on every
+                # run (this site did, twice per IFC model, until 2026-11-27).
                 proc = subprocess.run(
-                    args_list,
+                    _guarded_converter_argv(args_list),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=str(converter.parent),
@@ -912,8 +916,12 @@ def _try_cad2data(ifc_path: Path, output_dir: Path, *, conversion_depth: str = "
     try:
         import subprocess
 
+        from app.modules.boq.cad_import import _guarded_converter_argv
+
         result = subprocess.run(
-            [cad2data_bin, str(ifc_path), "--output-dir", str(output_dir), "--format", "csv,dae"],
+            _guarded_converter_argv(
+                [cad2data_bin, str(ifc_path), "--output-dir", str(output_dir), "--format", "csv,dae"]
+            ),
             capture_output=True,
             text=True,
             timeout=300,

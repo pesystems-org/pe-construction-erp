@@ -173,6 +173,18 @@ def get_frontend_dir() -> Path:
     # a directory named index.html would pass resolution here and then 500 on
     # the first request. Resolution has to gate on what the server will need.
 
+    # Option 0: an explicit build directory (OE_FRONTEND_DIST). Lets a second
+    # instance - a test or staging run beside the live one - serve its own
+    # build without touching the bundle the live server mounts.
+    import os
+
+    explicit = os.environ.get("OE_FRONTEND_DIST", "").strip()
+    if explicit:
+        explicit_dir = Path(explicit).expanduser()
+        if explicit_dir.is_dir() and (explicit_dir / "index.html").is_file():
+            return explicit_dir
+        raise FileNotFoundError(f"OE_FRONTEND_DIST={explicit} has no index.html")
+
     # Option 1: installed as package (pip install openconstructionerp)
     pkg_dir = Path(__file__).parent / "_frontend_dist"
     if pkg_dir.is_dir() and (pkg_dir / "index.html").is_file():

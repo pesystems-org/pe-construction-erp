@@ -1962,7 +1962,12 @@ export const boqApi = {
     ),
   get: (boqId: string) => apiGet<BOQWithPositions>(`/v1/boq/boqs/${boqId}`),
   create: (data: CreateBOQData) => apiPost<BOQ>('/v1/boq/boqs/', data),
-  deleteBoq: (boqId: string) => apiDelete(`/v1/boq/boqs/${boqId}`),
+  // 404 is declared expected: a bill that is already gone is the state a
+  // delete asks for (another tab, another user, a second click on a row
+  // that had not left the screen), and the one caller - the register -
+  // treats it as done. It still throws; it just stays out of the error diary.
+  deleteBoq: (boqId: string) =>
+    apiDelete(`/v1/boq/boqs/${boqId}`, undefined, { expectedStatuses: [404] }),
 
   /* Duplicate */
   duplicateBoq: (boqId: string) => apiPost<BOQ>(`/v1/boq/boqs/${boqId}/duplicate/`, {}),

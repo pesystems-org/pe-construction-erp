@@ -220,7 +220,7 @@ class MatchResult(Base):
     )
     # Denormalised from the run so a project-wide read (and the access check
     # on a single result) never has to join back up to the run.
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     line_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # ── the submitted line, exactly as pasted ────────────────────────────
     source_ref: Mapped[str] = mapped_column(String(100), nullable=False, default="")
@@ -407,7 +407,7 @@ class MatchPattern(Base):
     # Denormalised so pattern reads never join back through the ruling.
     result_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
     run_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     # The ruling this pattern encodes: confirmed / overridden / rejected.
     verdict: Mapped[str] = mapped_column(String(20), nullable=False)
     # ── the two texts as the scorer saw them ─────────────────────────────
@@ -476,7 +476,7 @@ class WebEstimate(Base):
     # first result it answered; the signature is what makes it reusable.
     result_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
     run_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     unit: Mapped[str] = mapped_column(String(40), nullable=False, default="")
     # ── what the model returned ──────────────────────────────────────────
@@ -552,7 +552,7 @@ class ReviewEvent(Base):
     # Denormalised like MatchDecision's: a replay across one run (or project)
     # must not have to join back through the result row.
     run_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
     payload: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"

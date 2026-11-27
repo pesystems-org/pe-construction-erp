@@ -177,11 +177,11 @@ def is_graphical_only(rel_path: str) -> bool:
 # 0xC0000022 before it can convert anything. So the binary is NOT patched.
 #
 # The neutralisation instead happens at the process boundary:
-# ``app/modules/boq/bin/ddc_guard.exe`` launches the converter as a debuggee,
-# and at the loader's initial breakpoint - the moment every static import is
-# bound - overwrites the ShellExecute* entry points inside the CHILD's copy
-# of shell32.dll with ``mov eax, 0x21; ret`` (a legal >32 success result).
-# It then detaches, so the child runs at native speed with no browser
-# capability. The signed image on disk is never touched, which means the
+# ``app/modules/boq/bin/ddc_guard.exe`` starts the converter inside a job
+# object (never as a debuggee - that ran the engine ~10x slower), learns of
+# each descendant as it is created, and overwrites the ShellExecute* entry
+# points inside that process's copy of shell32.dll with ``mov eax, 0x21; ret``
+# (a legal >32 success result) as soon as the image is mapped. The converter
+# runs at native speed. The signed image on disk is never touched, which means the
 # upstream manifest hash stays valid and a re-download needs no re-patching
 # at all - the next launch is simply guarded again.

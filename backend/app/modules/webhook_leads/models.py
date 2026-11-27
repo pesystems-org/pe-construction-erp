@@ -40,8 +40,8 @@ class WebhookSource(Base):
 
     __tablename__ = "oe_webhook_leads_source"
 
-    # Optional delivery-project scope. Plain GUID, no DB FK (see header).
-    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Optional delivery-project scope. FK ON DELETE CASCADE since v74/v76.
+    project_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     # api_key | hmac | jwt

@@ -578,7 +578,7 @@ def pull_eop_offers(
 _OFFER_DOC_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("analizi", ("анализ", "analiz", "единични цени", "unit price")),
     ("kss", ("ксс", "сметк", "kss", "quantity")),
-    ("lineen", ("линеен", "календарен", "график", "lineen", "schedule")),
+    ("lineen", ("линеен", "календарен", "график", "плг", "lineen", "schedule")),
     ("rabotna_raka", ("работна ръка", "работната ръка", "rabotna", "labour", "labor")),
     ("mehanizacia", ("механизац", "машини", "mechan", "machinery", "механизация")),
     ("tehnichesko", ("техническ", "концепц", "technical", "образец 1", "обрасец 1")),

@@ -282,7 +282,7 @@ class CostItemUsage(Base):
         ForeignKey("oe_costs_item.id", ondelete="CASCADE"),
         nullable=False,
     )
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False)
     used_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

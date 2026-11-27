@@ -9,7 +9,7 @@ Tables:
 
 import uuid
 
-from sqlalchemy import JSON, Float, Integer, String, Text
+from sqlalchemy import JSON, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import GUID, Base
@@ -68,7 +68,7 @@ class AIEstimateJob(Base):
         index=True,
     )
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )

@@ -1517,6 +1517,7 @@ class DwgTakeoffService:
         try:
             from app.modules.boq.cad_import import (
                 _converter_subprocess_env,
+                _guarded_converter_argv,
                 build_ddc_args,
                 detect_converter_capabilities,
                 find_converter,
@@ -1528,6 +1529,7 @@ class DwgTakeoffService:
             build_ddc_args = None  # type: ignore[assignment]
             detect_converter_capabilities = None  # type: ignore[assignment]
             _converter_subprocess_env = None  # type: ignore[assignment]
+            _guarded_converter_argv = None  # type: ignore[assignment]
 
         if converter is None:
             # Actionable install path - the previous message ("Please upload
@@ -1623,7 +1625,7 @@ class DwgTakeoffService:
             # detect_converter_capabilities).
             proc = await asyncio.to_thread(
                 lambda: subprocess.run(
-                    args,
+                    _guarded_converter_argv(args),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=str(converter.parent),

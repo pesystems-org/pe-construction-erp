@@ -85,6 +85,8 @@ class LoginRequest(BaseModel):
 
     email: EmailStr
     password: str = Field(..., min_length=1, max_length=128)
+    # Browser sessions only: keep the refresh cookie across browser restarts.
+    remember: bool | None = None
 
 
 class TokenResponse(BaseModel):
@@ -154,7 +156,10 @@ class RefreshRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 
-    refresh_token: str = Field(..., min_length=1, max_length=2048)
+    # Optional since 2026-11-27: a browser sends no token and the server reads
+    # its httpOnly cookie instead (only together with the cookie-mode header).
+    refresh_token: str | None = Field(default=None, min_length=1, max_length=2048)
+    remember: bool | None = None
 
 
 class FirstRunResponse(BaseModel):

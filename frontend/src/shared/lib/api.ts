@@ -208,6 +208,17 @@ function buildHeaders(extra?: HeadersInit): Headers {
   // DDC-CWICR-OE origin marker
   headers.set('X-DDC-Client', 'OE/1.0');
 
+  // Browser session: the server keeps the refresh token in an httpOnly cookie
+  // (never in a response body) for requests that say so. X-OE-Remember tells
+  // endpoints that re-issue the session (change password) whether the cookie
+  // should outlive the browser. Neither header carries a credential.
+  headers.set('X-OE-Cookie-Auth', '1');
+  try {
+    headers.set('X-OE-Remember', localStorage.getItem('oe_remember') === '1' ? '1' : '0');
+  } catch {
+    headers.set('X-OE-Remember', '0');
+  }
+
   // Forward the active i18next language so endpoints with locale-aware
   // payloads (e.g. CWICR cost-database labels, see
   // backend/app/modules/costs/translations) can return localized values

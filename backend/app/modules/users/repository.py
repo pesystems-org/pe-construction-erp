@@ -47,8 +47,11 @@ class UserRepository:
         offset: int = 0,
         limit: int = 50,
         is_active: bool | None = None,
+        account_id: uuid.UUID | None = None,
     ) -> tuple[list[User], int]:
         """List users with pagination. Returns (users, total_count).
+
+        ``account_id`` narrows to that account's members (team accounts).
 
         Erased accounts (``deleted_at`` set) are never returned. Deleting a user
         anonymises the row in place instead of removing it, because projects
@@ -68,6 +71,12 @@ class UserRepository:
         base = select(User).where(User.deleted_at.is_(None))
         if is_active is not None:
             base = base.where(User.is_active == is_active)
+        if account_id is not None:
+            from app.modules.accounts.models import AccountMembership
+
+            base = base.join(AccountMembership, AccountMembership.user_id == User.id).where(
+                AccountMembership.account_id == account_id
+            )
 
         # Count
         from sqlalchemy import func
@@ -186,7 +195,9 @@ class UserRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none() is not None
 
-    async def count_active_admins(self, *, exclude_id: uuid.UUID | None = None) -> int:
+    async def count_active_admins(
+        self, *, exclude_id: uuid.UUID | None = None, account_id: uuid.UUID | None = None
+    ) -> int:
         """Count active admin users, optionally excluding one id.
 
         Used by the self-erasure guard so the workspace is never left without
@@ -202,6 +213,13 @@ class UserRepository:
             .select_from(User)
             .where(User.role == "admin", User.is_active.is_(True), User.deleted_at.is_(None))
         )
+        if account_id is not None:
+            # Per account: one account's admins never stand in for another's.
+            from app.modules.accounts.models import AccountMembership
+
+            stmt = stmt.join(AccountMembership, AccountMembership.user_id == User.id).where(
+                AccountMembership.account_id == account_id
+            )
         if exclude_id is not None:
             stmt = stmt.where(User.id != exclude_id)
         return (await self.session.execute(stmt)).scalar_one()

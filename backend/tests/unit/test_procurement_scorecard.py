@@ -30,7 +30,7 @@ from app.modules.procurement.models import (
     PurchaseOrderItem,
 )
 from app.modules.procurement.service import ProcurementService
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 PROJECT_ID = uuid.uuid4()
 SUPPLIER_ID = "11111111-1111-1111-1111-111111111111"
@@ -46,6 +46,7 @@ async def session() -> AsyncSession:  # type: ignore[misc]
     Anything written here is undone on teardown.
     """
     async with transactional_session() as sess:
+        await ensure_project(sess, PROJECT_ID)
         yield sess
 
 
@@ -387,8 +388,8 @@ async def test_scorecard_accessible_scope_excludes_other_projects(
 ) -> None:
     """With a non-empty scope, only POs in the caller's accessible projects
     count; a PO in another project for the same supplier is excluded."""
-    mine = uuid.uuid4()
-    theirs = uuid.uuid4()
+    mine = await ensure_project(session)
+    theirs = await ensure_project(session)
     po_mine = _make_po(project_id=mine, po_number="PO-MINE", amount_total="100")
     po_theirs = _make_po(project_id=theirs, po_number="PO-THEIRS", amount_total="999")
     session.add_all([po_mine, po_theirs])
@@ -411,8 +412,8 @@ async def test_scorecard_admin_none_scope_sees_all_projects(
     """``accessible_project_ids=None`` is the admin "do not filter" sentinel:
     the cross-project overview still aggregates every project (preserving
     the existing admin supplier-overview behaviour)."""
-    a = uuid.uuid4()
-    b = uuid.uuid4()
+    a = await ensure_project(session)
+    b = await ensure_project(session)
     po_a = _make_po(project_id=a, po_number="PO-A", amount_total="100")
     po_b = _make_po(project_id=b, po_number="PO-B", amount_total="200")
     session.add_all([po_a, po_b])

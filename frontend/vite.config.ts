@@ -343,15 +343,25 @@ export default defineConfig({
     cesiumAssets(),
     pdfjsAssets(),
     jsonLdSoftwareVersion(),
-    {
-      name: 'oe-build-signature',
-      closeBundle() {
-        writeFileSync(
-          path.resolve(__dirname, 'dist/build.json'),
-          JSON.stringify({ sig: FRONTEND_SIG, built_at: new Date().toISOString() }),
-        );
-      },
-    },
+    (() => {
+      // Stamp the build into ITS output folder. It used to be a fixed
+      // dist/build.json, so a build into another --outDir (a test instance's
+      // bundle) rewrote the live bundle's stamp and told live clients a new
+      // version existed that the live index.html did not reference.
+      let outDir = path.resolve(__dirname, 'dist');
+      return {
+        name: 'oe-build-signature',
+        configResolved(config: { root: string; build: { outDir: string } }) {
+          outDir = path.resolve(config.root, config.build.outDir);
+        },
+        closeBundle() {
+          writeFileSync(
+            path.join(outDir, 'build.json'),
+            JSON.stringify({ sig: FRONTEND_SIG, built_at: new Date().toISOString() }),
+          );
+        },
+      };
+    })(),
     // ── Mobile PWA — Slice 1 ────────────────────────────────────────────
     // Installable PWA with offline-app-shell + i18n bundle caching.
     //

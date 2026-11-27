@@ -8,7 +8,7 @@ Tables:
 
 import uuid
 
-from sqlalchemy import JSON, Index, Integer, String
+from sqlalchemy import JSON, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import GUID, Base
@@ -25,7 +25,7 @@ class ValidationReport(Base):
     __table_args__ = (Index("ix_validation_target", "target_type", "target_id"),)
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

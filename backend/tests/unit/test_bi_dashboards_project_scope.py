@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 
 @pytest_asyncio.fixture
@@ -52,8 +52,8 @@ async def test_list_dashboards_shows_the_project_and_the_company_wide_only(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     await svc.create_dashboard(
         DashboardCreate(name="board-a", scope="project", project_id=project_a),
@@ -82,8 +82,8 @@ async def test_list_dashboards_without_a_project_is_unchanged(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     for name, pid in (("board-a", project_a), ("board-b", project_b), ("board-company", None)):
         await svc.create_dashboard(
@@ -110,7 +110,7 @@ async def test_a_project_view_does_not_widen_who_sees_what(
     svc = BIDashboardsService(session)
     alice = uuid.uuid4()
     bob = uuid.uuid4()
-    project_a = uuid.uuid4()
+    project_a = await ensure_project(session)
 
     await svc.create_dashboard(
         DashboardCreate(name="alice-board", scope="personal", project_id=project_a),
@@ -137,8 +137,8 @@ async def test_list_reports_shows_the_project_and_the_company_wide_only(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     code_a, code_b, code_company = _code(), _code(), _code()
     await svc.create_report(
@@ -174,8 +174,8 @@ async def test_list_schedules_follows_the_project_of_its_report(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     made: dict[str, uuid.UUID] = {}
     for label, pid in (("a", project_a), ("b", project_b), ("company", None)):
@@ -211,8 +211,8 @@ async def test_a_schedule_pinned_elsewhere_does_not_ride_in_on_a_company_report(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     report = await svc.create_report(
         ReportDefinitionCreate(code=_code(), name="report-company"),
@@ -245,8 +245,8 @@ async def test_list_filters_shows_the_project_and_the_company_wide_only(
 
     svc = BIDashboardsService(session)
     owner = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     for name, pid in (("filter-a", project_a), ("filter-b", project_b), ("filter-company", None)):
         await svc.create_filter(
@@ -273,8 +273,8 @@ async def test_a_shared_filter_obeys_the_project_view_too(
     svc = BIDashboardsService(session)
     alice = uuid.uuid4()
     bob = uuid.uuid4()
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     await svc.create_filter(
         SavedFilterCreate(
@@ -311,8 +311,8 @@ async def test_list_kpi_definitions_shows_the_project_and_the_company_wide_only(
     from app.modules.bi_dashboards.service import BIDashboardsService
 
     svc = BIDashboardsService(session)
-    project_a = uuid.uuid4()
-    project_b = uuid.uuid4()
+    project_a = await ensure_project(session)
+    project_b = await ensure_project(session)
 
     code_a, code_b, code_system = _code(), _code(), _code()
     for code, pid in ((code_a, project_a), (code_b, project_b), (code_system, None)):

@@ -4006,8 +4006,14 @@ async def update_cost_item(
     existing = await service.get_cost_item(item_id)
     await _enforce_item_catalog_ownership(existing, user, catalog_service)
     await _require_corpus_write_right(existing.catalog_id, user, catalog_service)
-    if data.catalog_id is not None and data.catalog_id != existing.catalog_id:
-        await _require_corpus_write_right(data.catalog_id, user, catalog_service)
+    # An update that names another catalogue needs the write right there too.
+    # Read from the fields the caller actually sent: ``CostItemUpdate`` has no
+    # ``catalog_id`` today, and ``data.catalog_id`` raised AttributeError on
+    # EVERY update (500 on PATCH since the check was added). Reading the sent
+    # fields keeps the check in force the day the schema gains that field.
+    target_catalog = data.model_dump(exclude_unset=True).get("catalog_id")
+    if target_catalog is not None and target_catalog != existing.catalog_id:
+        await _require_corpus_write_right(target_catalog, user, catalog_service)
     item = await service.update_cost_item(item_id, data)
     return CostItemResponse.model_validate(item)
 

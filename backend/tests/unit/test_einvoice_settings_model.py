@@ -19,7 +19,11 @@ _INFRASTRUCTURE = {"id", "scope", "updated_by", "created_at", "updated_at"}
 
 
 def _stored_columns() -> set[str]:
-    return {c.name for c in EInvoiceSettings.__table__.columns} - _INFRASTRUCTURE
+    # ``_oe_dynamic`` marks ``tenant_id``, which account isolation appends to
+    # every account-scoped table at boot: infrastructure, not an invoice field.
+    return {
+        c.name for c in EInvoiceSettings.__table__.columns if not getattr(c, "_oe_dynamic", False)
+    } - _INFRASTRUCTURE
 
 
 def _filled() -> EInvoiceSettings:

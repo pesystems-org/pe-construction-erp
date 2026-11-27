@@ -35,7 +35,7 @@ class Invoice(Base):
     )
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -207,7 +207,7 @@ class ProjectBudget(Base):
     __table_args__ = (UniqueConstraint("project_id", "wbs_id", "category", name="uq_finance_budget_proj_wbs_cat"),)
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -250,7 +250,7 @@ class EVMSnapshot(Base):
     __tablename__ = "oe_finance_evm_snapshot"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -320,7 +320,7 @@ class LedgerEntry(Base):
         ),
     )
 
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     transaction_ref: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     account_code: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -376,7 +376,7 @@ class LedgerAccount(Base):
     # NULL = workspace/tenant-scoped account shared by every project; a value
     # pins the account to one project. Mirrors the nullable-scope pattern used
     # by saved views.
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     account_code: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     account_type: Mapped[str] = mapped_column(String(20), nullable=False, index=True)

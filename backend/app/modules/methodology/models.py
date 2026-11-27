@@ -82,7 +82,7 @@ class Methodology(Base):
     scope: Mapped[str] = mapped_column(String(20), nullable=False, server_default="builtin")
     # Cross-module project reference (plain string per convention); set only for
     # project-scoped clones, NULL for built-ins and packs.
-    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     country_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
     industry: Mapped[str | None] = mapped_column(String(64), nullable=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -172,7 +172,7 @@ class AnalyticDimension(Base):
         Index("ix_analytic_dimension_methodology", "methodology_slug"),
     )
 
-    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     methodology_slug: Mapped[str | None] = mapped_column(String(80), nullable=True)
     key: Mapped[str] = mapped_column(String(80), nullable=False)
     label: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -303,7 +303,7 @@ class FundingSource(Base):
     __tablename__ = "oe_funding_source"
     __table_args__ = (Index("ix_funding_source_project_id", "project_id"),)
 
-    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     code: Mapped[str] = mapped_column(String(80), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")

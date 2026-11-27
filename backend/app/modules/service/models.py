@@ -519,7 +519,7 @@ class ServiceRecurringSchedule(Base):
     # worker does not need a second lookup. Both nullable: tenant-wide
     # schedules are valid for fleet maintenance.
     project_id: Mapped[uuid.UUID | None] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )

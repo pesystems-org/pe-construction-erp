@@ -20,7 +20,7 @@ from app.modules.assets import discovery as disc
 from app.modules.assets import lifecycle as lc
 from app.modules.assets.service import AssetOpsService
 from app.modules.bim_hub.models import BIMElement, BIMModel
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 TODAY = date(2026, 6, 6)
 
@@ -172,6 +172,8 @@ async def session() -> AsyncSession:
 
 
 async def _seed(session: AsyncSession, project_id, **overrides) -> BIMElement:
+    # ``oe_bim_model.project_id`` keys to the project table (v73).
+    await ensure_project(session, project_id)
     model = BIMModel(
         project_id=project_id,
         name=overrides.pop("model_name", "Mechanical.rvt"),

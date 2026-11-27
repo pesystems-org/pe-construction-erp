@@ -87,7 +87,7 @@ class RebarShape(Base):
     )
     # Denormalised from the import so a project-wide query over shapes does not
     # have to join, and so an IDOR check can be made on the row itself.
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     line_no: Mapped[int] = mapped_column(Integer, nullable=False)
     # Super-group: BF2D, BF3D, BFWE, BFMA, BFGT or BFAU.
     super_group: Mapped[str] = mapped_column(String(4), nullable=False, index=True)

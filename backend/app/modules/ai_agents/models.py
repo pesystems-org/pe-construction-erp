@@ -28,7 +28,7 @@ class AgentRun(Base):
     __tablename__ = "oe_ai_agents_run"
 
     agent_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
     # running | completed | failed
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
@@ -116,7 +116,7 @@ class AIFeedback(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
     # Optional project scope. Verified against the caller's access at write time
     # so a verdict can never be attributed to a project they cannot see.
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     # Which AI surface the verdict is about (short slug, e.g. "ai_estimator").
     surface: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
     # Opaque pointer to the specific output the verdict is about (a run id, a

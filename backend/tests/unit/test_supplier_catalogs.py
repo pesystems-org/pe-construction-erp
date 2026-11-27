@@ -61,7 +61,11 @@ from app.modules.supplier_catalogs.service import (
     _fold_receipt_into_cost,
     _normalise_currency,
 )
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
+
+# Every row here keys ``project_id`` to the project table (v74/v76); the
+# ``session`` fixture creates this project so the rows can name it.
+PROJECT_ID = uuid.uuid4()
 
 # ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -76,6 +80,7 @@ async def session() -> AsyncIterator[AsyncSession]:
     teardown, leaving the database pristine for the next test.
     """
     async with transactional_session() as s:
+        await ensure_project(s, PROJECT_ID)
         yield s
 
 
@@ -332,7 +337,7 @@ async def test_pr_full_workflow_with_approval_chain(session, captured_events):
     svc = SupplierCatalogsService(session)
     vendor = await _seed_vendor(svc)
     item = await _seed_item(svc, "SKU-PR")
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
 
     pr = await svc.create_pr(
         PRCreate(
@@ -389,7 +394,7 @@ async def test_pr_submit_without_chain_auto_approves(session):
     item = await _seed_item(svc, "SKU-AUTO")
     pr = await svc.create_pr(
         PRCreate(
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             approval_chain=[],
             lines=[
                 PRLineCreate(
@@ -411,7 +416,7 @@ async def test_pr_reject(session, captured_events):
     item = await _seed_item(svc, "SKU-REJ")
     pr = await svc.create_pr(
         PRCreate(
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             approval_chain=["user-a"],
             lines=[
                 PRLineCreate(
@@ -436,7 +441,7 @@ async def test_pr_cannot_convert_unless_approved(session):
     item = await _seed_item(svc, "SKU-Q")
     pr = await svc.create_pr(
         PRCreate(
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 PRLineCreate(
                     catalog_item_id=item.id,
@@ -459,7 +464,7 @@ async def test_pr_cannot_convert_with_inactive_vendor(session):
     item = await _seed_item(svc, "SKU-K")
     pr = await svc.create_pr(
         PRCreate(
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             approval_chain=[],
             lines=[
                 PRLineCreate(
@@ -488,7 +493,7 @@ async def test_po_lifecycle(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -523,7 +528,7 @@ async def test_po_cannot_send_twice(session):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -551,7 +556,7 @@ async def test_post_gr_updates_stock_and_po_status(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -628,7 +633,7 @@ async def test_gr_cannot_exceed_outstanding(session):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -669,7 +674,7 @@ async def test_gr_low_stock_alert(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -702,13 +707,16 @@ async def _build_po_received(
     price: Decimal = Decimal("100"),
     currency: str = "EUR",
 ) -> tuple[PurchaseOrder, Warehouse, Vendor]:
+    # Reused by other modules' tests with their own session fixture: make sure
+    # the project the order names exists (``project_id`` keys to it, v74).
+    await ensure_project(svc.session, PROJECT_ID)
     vendor = await _seed_vendor(svc, f"V-{uuid.uuid4().hex[:5]}")
     item = await _seed_item(svc, f"SKU-{uuid.uuid4().hex[:5]}")
     wh = await _seed_warehouse(svc)
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             currency=currency,
             lines=[
                 POLineCreate(
@@ -893,7 +901,7 @@ async def test_match_invoice_qty_exception_no_gr(session):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -1199,7 +1207,7 @@ async def test_match_invoice_uses_profile_tolerance(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -1332,7 +1340,7 @@ async def test_recompute_scorecard_full_pipeline(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             expected_delivery="2030-01-01",
             lines=[
                 POLineCreate(
@@ -1494,7 +1502,7 @@ async def test_peppol_ingest_creates_invoice_and_matches(session, captured_event
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -1634,7 +1642,7 @@ async def test_gr_emits_canonical_stock_low_event(session, captured_events):
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -1835,7 +1843,7 @@ async def test_cross_project_idor_pr_approve(session, monkeypatch, _no_event_dis
     svc = SupplierCatalogsService(session)
     owner = str(uuid.uuid4())
     attacker = str(uuid.uuid4())
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     item = await _seed_item(svc, "SKU-IDOR-PR")
 
     # Build + submit the PR as the legitimate project owner.
@@ -1875,7 +1883,7 @@ async def test_cross_project_idor_po_send(session, monkeypatch, _no_event_dispat
     svc = SupplierCatalogsService(session)
     owner = str(uuid.uuid4())
     attacker = str(uuid.uuid4())
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     vendor = await _seed_vendor(svc)
     item = await _seed_item(svc, "SKU-IDOR-PO")
 
@@ -1911,7 +1919,7 @@ async def test_cross_project_idor_invoice_match(session, monkeypatch, _no_event_
     svc = SupplierCatalogsService(session)
     owner = str(uuid.uuid4())
     attacker = str(uuid.uuid4())
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     vendor = await _seed_vendor(svc)
     item = await _seed_item(svc, "SKU-IDOR-INV")
     wh = await _seed_warehouse(svc)
@@ -2077,7 +2085,7 @@ async def _receive_po(
     po = await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             currency=currency,
             lines=[
                 POLineCreate(
@@ -2291,7 +2299,7 @@ async def test_delete_vendor_refused_by_a_purchase_order(session):
     await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,
@@ -2424,7 +2432,7 @@ async def test_delete_catalog_item_refused_by_an_order_line(session):
     await svc.create_po(
         POCreateExt(
             vendor_id=vendor.id,
-            project_id=uuid.uuid4(),
+            project_id=PROJECT_ID,
             lines=[
                 POLineCreate(
                     catalog_item_id=item.id,

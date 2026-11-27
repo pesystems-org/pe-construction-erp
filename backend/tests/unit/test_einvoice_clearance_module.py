@@ -40,7 +40,7 @@ from app.modules.einvoice_clearance.models import (
 )
 from app.modules.einvoice_clearance.permissions import register_einvoice_clearance_permissions
 from app.modules.einvoice_clearance.validators import register_einvoice_clearance_rules
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 # The eight the specification demands. ``delivered`` is the ninth and is tested
 # separately: a routed Peppol document has no authority to clear it, and
@@ -924,7 +924,8 @@ class TestSharedEngineIsReused:
         # nothing is reimplemented.
         from app.modules.finance.models import Invoice, InvoiceLineItem
 
-        project_id = uuid.uuid4()
+        # The finance invoice keys ``project_id`` to the project table (v74).
+        project_id = await ensure_project(session)
         invoice = Invoice(
             project_id=project_id,
             invoice_direction="receivable",
@@ -1271,7 +1272,12 @@ class TestMigrationMatchesTheModels:
             "oe_einvoice_clearance_event",
         ):
             assert name in recorder.tables, name
-            declared = set(Base.metadata.tables[name].columns.keys())
+            # ``tenant_id`` (marked ``_oe_dynamic``) is appended to every
+            # account-scoped table at boot and created by accounts v70, not by
+            # this module's revision.
+            declared = {
+                c.key for c in Base.metadata.tables[name].columns if not getattr(c, "_oe_dynamic", False)
+            }
             built = set(recorder.tables[name])
             assert built == declared, f"{name}: migration {sorted(built ^ declared)}"
 
@@ -1284,7 +1290,11 @@ class TestMigrationMatchesTheModels:
             "oe_einvoice_clearance_document",
             "oe_einvoice_clearance_event",
         ):
-            declared = {ix.name for ix in Base.metadata.tables[name].indexes if ix.name}
+            declared = {
+                ix.name
+                for ix in Base.metadata.tables[name].indexes
+                if ix.name and not all(getattr(c, "_oe_dynamic", False) for c in ix.columns)
+            }
             built = {ix for ix, (table, _cols) in recorder.indexes.items() if table == name}
             assert declared <= built, f"{name}: missing {sorted(declared - built)}"
 

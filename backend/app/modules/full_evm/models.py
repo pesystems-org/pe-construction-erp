@@ -105,7 +105,7 @@ class EVMForecast(Base):
     __tablename__ = "oe_evm_forecast"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -168,7 +168,7 @@ class EVMBaseline(Base):
         UniqueConstraint("project_id", "name", name="uq_full_evm_baseline_project_name"),
     )
 
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(
@@ -355,7 +355,7 @@ class EVMMeasure(Base):
         index=True,
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(),
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
         doc="Denormalised from the baseline so project scoping never needs a join",

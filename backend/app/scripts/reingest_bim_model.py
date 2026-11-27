@@ -184,9 +184,11 @@ def _probe_ddc_cli_style(converter: Path) -> str:
     """Return ``"v18"`` (flag-based) or ``"legacy"`` (positional)."""
     import subprocess
 
+    from app.modules.boq.cad_import import _guarded_converter_argv
+
     try:
         proc = subprocess.run(
-            [str(converter), "--help"],
+            _guarded_converter_argv([str(converter), "--help"]),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(converter.parent),
@@ -224,7 +226,7 @@ def _run_ddc_extraction(
         _excel_elements_to_bim_result,
         process_ifc_file,
     )
-    from app.modules.boq.cad_import import find_converter, parse_cad_excel
+    from app.modules.boq.cad_import import _guarded_converter_argv, find_converter, parse_cad_excel
 
     result = process_ifc_file(original_path, tmp_dir, "standard")
     if result.get("element_count", 0) > 0:
@@ -251,7 +253,7 @@ def _run_ddc_extraction(
     for args, expected_output in invocations:
         logger.info("Direct DDC call: %s", args)
         proc = subprocess.run(
-            args,
+            _guarded_converter_argv([str(a) for a in args]),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(converter.parent),

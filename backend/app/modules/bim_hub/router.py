@@ -2038,7 +2038,11 @@ async def _generate_pdf_in_background(
 
     converter_ext = ext.lstrip(".").lower()
     try:
-        from app.modules.boq.cad_import import _converter_subprocess_env, find_converter
+        from app.modules.boq.cad_import import (
+            _converter_subprocess_env,
+            _guarded_converter_argv,
+            find_converter,
+        )
     except ImportError:
         logger.warning("PDF generation skipped - cad_import not available")
         return
@@ -2063,7 +2067,7 @@ async def _generate_pdf_in_background(
 
             def _run_pdf() -> tuple[int, bytes]:
                 proc = subprocess.run(
-                    [str(converter), str(_tmp_cad_path.resolve()), str(pdf_target)],
+                    _guarded_converter_argv([str(converter), str(_tmp_cad_path.resolve()), str(pdf_target)]),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=str(converter.parent),

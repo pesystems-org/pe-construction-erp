@@ -150,7 +150,7 @@ class EacRuleset(Base):
         nullable=True,
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True)
     is_template: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -259,7 +259,7 @@ class EacRule(Base):
         server_default="1",
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
 
@@ -846,7 +846,7 @@ class EacBlockGraph(Base):
         server_default="[]",
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
 

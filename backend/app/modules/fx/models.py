@@ -187,7 +187,7 @@ class FxPolicy(Base):
 
     # Plain GUID rather than a cross-module foreign key, matching how the costs
     # module references projects; the unique constraint indexes it.
-    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=False)
     # The currency the estimate is built in.
     estimating_currency: Mapped[str] = mapped_column(String(3), nullable=False, default="EUR", server_default="EUR")
     # The currency commitments are placed in.

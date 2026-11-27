@@ -5,17 +5,13 @@
  * Resolves the TenderOps workspace URL for "back to TenderOps" links.
  *
  * ``VITE_TENDEROPS_URL`` always wins when set. Without it the right target
- * depends on where the SPA itself is served from: on a developer machine it
- * is the local TenderOps instance (:9000); on a deployed host a loopback
- * URL would send the user's browser to *their own* machine, so the public
- * tunnel domain is used instead.
+ * is the public TenderOps site (the local :9000 instance is retired).
  */
 export function tenderOpsUrl(): string {
   const configured = import.meta.env.VITE_TENDEROPS_URL;
   if (configured) return configured;
-  const host = window.location.hostname;
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
-    return 'http://localhost:9000';
-  }
+  // The local TenderOps instance (:9000) was retired on 2026-11-15; pointing a
+  // local browser at it made the logo and sidebar link dead ends. Without an
+  // explicit VITE_TENDEROPS_URL every host now goes to the public site.
   return 'https://tenderops.io';
 }

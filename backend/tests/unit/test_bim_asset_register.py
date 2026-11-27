@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.bim_hub.models import BIMElement, BIMModel
 from app.modules.bim_hub.repository import BIMElementRepository
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 
 @pytest_asyncio.fixture
@@ -37,6 +37,8 @@ async def session() -> AsyncSession:
 async def _seed_element(session: AsyncSession, **overrides) -> BIMElement:
     """Insert one model + one element. Returns the element."""
     project_id = overrides.pop("project_id", uuid.uuid4())
+    # ``oe_bim_model.project_id`` keys to the project table (v73).
+    await ensure_project(session, project_id)
     model = BIMModel(
         project_id=project_id,
         name=overrides.pop("model_name", "Test Model"),

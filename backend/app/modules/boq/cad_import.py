@@ -296,10 +296,17 @@ def _guarded_converter_argv(args: list[str]) -> list[str]:
     conversions. The binaries are Authenticode-signed, so the ad call
     cannot be removed on disk without invalidating the signature (measured
     2026-10-27: a patched exe dies on start with 0xC0000022). The guard is
-    a tiny launcher that runs the converter as a debuggee, neuters the
-    ``ShellExecute*`` entry points in the child's copy of shell32 at the
-    loader breakpoint, then detaches - the child converts at native speed
-    with no browser capability and an untouched on-disk signature.
+    a tiny launcher - not a debugger - that starts the converter inside a
+    job object, is told of every descendant the moment it is created, and
+    overwrites the ``ShellExecute*`` entry points in each one's copy of
+    shell32 as soon as that image is mapped (see ``bin/ddc_guard.c`` for the
+    three layers and their measured limits). The converter runs at native
+    speed with an untouched on-disk signature.
+
+    EVERY converter launch must come through here.
+    ``tests/unit/test_every_converter_launch_goes_through_the_guard.py``
+    fails on a launch that does not: until 2026-11-27 five sites did not,
+    and IFC processing opened the page twice per model.
 
     Transparent passthrough when the guard cannot apply (non-Windows,
     non-.exe argv, missing guard binary): a converter that pops an ad is
@@ -1223,6 +1230,7 @@ def detect_converter_version(extension: str) -> dict[str, str | None]:
             import subprocess
 
             for pkg in (f"ddc-{extension}converter", f"ddc-{extension}-converter"):
+                # not-a-converter: dpkg-query asks the package manager for a version
                 proc = subprocess.run(
                     ["dpkg-query", "-f", "${Version}", "-W", pkg],
                     stdout=subprocess.PIPE,

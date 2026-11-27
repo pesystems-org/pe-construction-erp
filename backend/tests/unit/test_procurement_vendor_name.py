@@ -33,13 +33,18 @@ from app.modules.procurement import router as procurement_router
 from app.modules.procurement.models import PurchaseOrder
 from app.modules.procurement.service import ProcurementService
 from app.modules.reporting.service import ReportingService
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
+
+# Every row here keys ``project_id`` to the project table (v74/v76); the
+# ``session`` fixture creates this project so the rows can name it.
+PROJECT_ID = uuid.uuid4()
 
 
 @pytest_asyncio.fixture
 async def session() -> AsyncIterator[AsyncSession]:
     """Per-test PostgreSQL session inside a rolled-back outer transaction."""
     async with transactional_session() as s:
+        await ensure_project(s, PROJECT_ID)
         yield s
 
 
@@ -80,7 +85,7 @@ async def test_po_list_names_a_vendor_that_has_only_an_email(session: AsyncSessi
     session.add(vendor)
     await session.flush()
 
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     session.add(
         PurchaseOrder(
             project_id=project_id,
@@ -116,7 +121,7 @@ async def test_po_list_prefers_the_company_name_over_the_email(session: AsyncSes
     session.add(vendor)
     await session.flush()
 
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     session.add(
         PurchaseOrder(
             project_id=project_id,
@@ -145,7 +150,7 @@ async def test_po_list_falls_back_to_the_person_when_there_is_no_company(session
     session.add(vendor)
     await session.flush()
 
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     session.add(
         PurchaseOrder(
             project_id=project_id,
@@ -182,7 +187,7 @@ async def test_retainage_report_names_a_vendor_that_has_only_an_email(session: A
     session.add(vendor)
     await session.flush()
 
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     session.add(
         PurchaseOrder(
             project_id=project_id,
@@ -225,7 +230,7 @@ async def test_a_failed_vendor_lookup_is_logged_where_somebody_sees_it(
     session.add(vendor)
     await session.flush()
 
-    project_id = uuid.uuid4()
+    project_id = PROJECT_ID
     session.add(
         PurchaseOrder(
             project_id=project_id,

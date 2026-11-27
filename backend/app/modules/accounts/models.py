@@ -9,8 +9,9 @@ Tables:
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import GUID, Base
@@ -90,3 +91,41 @@ class AccountMembership(Base):
 
     def __repr__(self) -> str:
         return f"<AccountMembership user={self.user_id} account={self.account_id} {self.role_in_account}>"
+
+
+#: How long an invite link stays valid.
+INVITE_TTL_DAYS = 7
+#: Roles an account admin may hand out (the per-user RBAC role, not the membership tier).
+INVITE_ROLES: frozenset[str] = frozenset({"admin", "manager", "editor", "viewer"})
+
+
+class AccountInvite(Base):
+    """A pending invitation into an account (team accounts, 2026-11-27).
+
+    Only the SHA-256 of the token is stored: the link is shown once to the
+    inviting admin (email delivery is not configured on every install) and a
+    database read never yields a usable link. Accepting creates the user,
+    places them in this account with ``role`` and marks the invite used.
+    """
+
+    __tablename__ = "oe_accounts_invite"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("oe_accounts_account.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(50), nullable=False, default="editor")
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("oe_users_user.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("oe_users_user.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self) -> str:
+        return f"<AccountInvite {self.email} -> {self.account_id} {self.role}>"
+

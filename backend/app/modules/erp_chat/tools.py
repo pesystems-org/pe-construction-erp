@@ -1427,9 +1427,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name+unit+section, then computes per-position median/min/max/spread, per-offer KSS "
             "sums and ranking, QTY CHANGED / ARITH / MISSING ROW flags, near-identical-rate "
             "correlation between bidder pairs, doc-type coverage and analysis coverage. "
-            "Deterministic substrate — the commission-level findings are narrated on top of it. "
+            "It also returns, ready to narrate: `low_price_test` (art.72 - each offer against the mean "
+            "of the OTHER offers), `declared_rule` (declared price as a multiple of the КСС sum, read "
+            "from the offers), `compliance` (per offer: price offer, КСС n/N, analyses, schedule, labour "
+            "and machinery diagrams, signed files - from every file in the offer), `analyses`, "
+            "`findings` (statement, evidence, legal basis, status ФЛАГ / ПОТВЪРДЕНО / НЕПРОВЕРЕНО), "
+            "`scoring` (per offer; '?' = cannot be verified from the files, NOT 'missing') and "
+            "`requirements`. With out_xlsx it writes the nine-sheet workbook РЕЗЮМЕ, КЛАСИРАНЕ, "
+            "СЪОТВЕТСТВИЕ, ЦЕНОВА МАТРИЦА, АНОМАЛИИ, АНАЛИЗИ, НАХОДКИ, ОЦЕНКА, ИЗИСКВАНИЯ. "
+            "When the dossier has no separate copy of the buyer's bill the reference is built from "
+            "the offers' own priced bills (`reference.source` = 'consensus'). "
+            "Deterministic substrate — narrate it, never add a finding it does not contain. "
             "Call AFTER pull_eop_offers (tender_id) or against a local directory with one "
-            "subdir per offer plus the reference bill (offers_dir)."
+            "subdir per offer (offers_dir)."
         ),
         "input_schema": {
             "type": "object",
@@ -5449,7 +5459,8 @@ async def handle_evaluate_tender_offers(session: AsyncSession, args: dict[str, A
             "summary": (
                 f"Оценка на офертите: {res['n_offers']} оферти x {res['n_positions']} позиции, "
                 f"{res['n_flagged_positions']} позиции с флаг, "
-                f"{len(res['correlation_flags'])} корелационни двойки"
+                f"{sum(1 for f in res.get('findings') or [] if f['status'] == 'ФЛАГ')} находки за проверка, "
+                f"{sum(1 for f in res.get('findings') or [] if f['status'] == 'ПОТВЪРДЕНО')} потвърдени"
                 + (f" — №1 {top['bidder'][:40]} @ {top['kss_sum']} €" if top else "")
                 + (f" | xlsx: {res['xlsx']}" if res.get("xlsx") else "")
             ),

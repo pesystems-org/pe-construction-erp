@@ -1,218 +1,213 @@
 // DDC-CWICR-OE: DataDrivenConstruction · OpenConstructionERP
 // Copyright (c) 2026 Artem Boiko / DataDrivenConstruction
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { useAuthStore } from './useAuthStore';
+import { COOKIE_AUTH_HEADERS, useAuthStore } from './useAuthStore';
 import { COMPANY_TYPE_STORAGE_KEY } from '@/app/layout/useCompanyWorkspace';
 
-describe('useAuthStore', () => {
+const tokenFor = (userId: string) => `header.${btoa(JSON.stringify({ sub: userId, role: 'editor' }))}.signature`;
+
+function okRefresh(access: string) {
+  return vi.fn(async () => new Response(JSON.stringify({ access_token: access, refresh_token: '' }), { status: 200 }));
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe('useAuthStore (refresh token in an httpOnly cookie, access token in memory)', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
-    useAuthStore.setState({ accessToken: null, isAuthenticated: false, sessionHandoffPending: false, userEmail: null, userId: null });
-  });
-
-  it('should start unauthenticated', () => {
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
-    expect(state.userEmail).toBeNull();
-  });
-
-  it('should set tokens with remember=true (localStorage)', () => {
-    useAuthStore.getState().setTokens('access123', 'refresh456', true, 'test@example.com');
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(state.accessToken).toBe('access123');
-    expect(state.userEmail).toBe('test@example.com');
-    expect(localStorage.getItem('oe_access_token')).toBe('access123');
-    expect(localStorage.getItem('oe_user_email')).toBe('test@example.com');
-  });
-
-  it('should set tokens with remember=false (sessionStorage)', () => {
-    useAuthStore.getState().setTokens('access123', 'refresh456', false, 'test@example.com');
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(sessionStorage.getItem('oe_access_token')).toBe('access123');
-    expect(localStorage.getItem('oe_access_token')).toBeNull();
-  });
-
-  it('should clear everything on logout', () => {
-    useAuthStore.getState().setTokens('access123', 'refresh456', true, 'test@example.com');
-    useAuthStore.getState().logout();
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
-    expect(state.userEmail).toBeNull();
-    expect(localStorage.getItem('oe_access_token')).toBeNull();
-    expect(localStorage.getItem('oe_user_email')).toBeNull();
-  });
-
-  it('should load from localStorage', () => {
-    localStorage.setItem('oe_access_token', 'stored_token');
-    localStorage.setItem('oe_user_email', 'stored@example.com');
-    useAuthStore.getState().loadFromStorage();
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(state.accessToken).toBe('stored_token');
-    expect(state.userEmail).toBe('stored@example.com');
-  });
-
-  it('should load from sessionStorage when localStorage is empty', () => {
-    sessionStorage.setItem('oe_access_token', 'session_token');
-    useAuthStore.getState().loadFromStorage();
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(state.accessToken).toBe('session_token');
-  });
-
-  it('should remain unauthenticated when both storages are empty', () => {
-    useAuthStore.getState().loadFromStorage();
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-  });
-
-  describe('cross-window session handoff', () => {
-    // A token-less window ("Open in new window" on a session-only login)
-    // broadcasts a request; a sibling holding sessionStorage tokens answers
-    // through a nonce-keyed localStorage response. The requester lifts them
-    // into its own sessionStorage and authenticates without a login bounce.
-    it('adopts the session when a sibling answers the handoff request', async () => {
-      useAuthStore.getState().loadFromStorage();
-      expect(useAuthStore.getState().sessionHandoffPending).toBe(true);
-
-      const req = JSON.parse(localStorage.getItem('oe_session_handoff_request')!) as { resKey: string };
-      expect(req.resKey).toContain('oe_session_handoff_response_');
-      // Sibling side: write the response and fire the event the requester hears.
-      const answer = JSON.stringify({ access: 'adopted_access', refresh: 'adopted_refresh' });
-      localStorage.setItem(req.resKey, answer);
-      window.dispatchEvent(new StorageEvent('storage', { key: req.resKey, newValue: answer }));
-
-      await vi.waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(true));
-      const state = useAuthStore.getState();
-      expect(state.accessToken).toBe('adopted_access');
-      expect(state.sessionHandoffPending).toBe(false);
-      // Adopted into sessionStorage — remember-me semantics preserved.
-      expect(sessionStorage.getItem('oe_access_token')).toBe('adopted_access');
-      expect(sessionStorage.getItem('oe_refresh_token')).toBe('adopted_refresh');
-      expect(localStorage.getItem('oe_access_token')).toBeNull();
-      // Both handoff keys are cleaned up.
-      expect(localStorage.getItem('oe_session_handoff_request')).toBeNull();
-      expect(localStorage.getItem(req.resKey)).toBeNull();
+    useAuthStore.setState({
+      accessToken: null,
+      isAuthenticated: false,
+      sessionHandoffPending: false,
+      userEmail: null,
+      userId: null,
+      userFullName: null,
+      userRole: null,
     });
+  });
 
-    it('times out cleanly when no sibling holds a session', async () => {
-      vi.useFakeTimers();
-      try {
-        useAuthStore.getState().loadFromStorage();
-        expect(useAuthStore.getState().sessionHandoffPending).toBe(true);
-        await vi.advanceTimersByTimeAsync(400);
-        expect(useAuthStore.getState().sessionHandoffPending).toBe(false);
-        expect(useAuthStore.getState().isAuthenticated).toBe(false);
-        expect(localStorage.getItem('oe_session_handoff_request')).toBeNull();
-      } finally {
-        vi.useRealTimers();
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('starts unauthenticated', () => {
+    const state = useAuthStore.getState();
+    expect(state.isAuthenticated).toBe(false);
+    expect(state.accessToken).toBeNull();
+  });
+
+  it('never writes a token to either storage tier', () => {
+    useAuthStore.getState().setTokens(tokenFor('u1'), 'refresh-ignored', true, 'a@example.com');
+    expect(useAuthStore.getState().accessToken).toBe(tokenFor('u1'));
+    for (const store of [localStorage, sessionStorage]) {
+      for (let i = 0; i < store.length; i++) {
+        const value = store.getItem(store.key(i)!) ?? '';
+        expect(value).not.toContain('signature');
+        expect(value).not.toContain('refresh-ignored');
       }
-    });
+    }
+    expect(localStorage.getItem('oe_remember')).toBe('1');
+    expect(localStorage.getItem('oe_user_email')).toBe('a@example.com');
+  });
+
+  it('remember=false clears the remember hint', () => {
+    localStorage.setItem('oe_remember', '1');
+    useAuthStore.getState().setTokens(tokenFor('u1'), '', false, 'a@example.com');
+    expect(localStorage.getItem('oe_remember')).toBeNull();
+  });
+
+  it('restores the session from the cookie on page load', async () => {
+    localStorage.setItem('oe_user_email', 'a@example.com');
+    const fetchMock = okRefresh(tokenFor('u1'));
+    vi.stubGlobal('fetch', fetchMock);
+    useAuthStore.getState().loadFromStorage();
+    expect(useAuthStore.getState().sessionHandoffPending).toBe(true);
+    await flush();
+    await flush();
+    const state = useAuthStore.getState();
+    expect(state.isAuthenticated).toBe(true);
+    expect(state.userId).toBe('u1');
+    expect(state.sessionHandoffPending).toBe(false);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain('/auth/refresh/');
+    expect((init.headers as Record<string, string>)['X-OE-Cookie-Auth']).toBe('1');
+    expect(JSON.parse(init.body as string)).not.toHaveProperty('refresh_token');
+  });
+
+  it('restores a session opened without an email (register / SSO / invite) after a reload', async () => {
+    vi.stubGlobal('fetch', okRefresh(tokenFor('u1')));
+    useAuthStore.getState().setTokens(tokenFor('u1'), '', false);
+    expect(localStorage.getItem('oe_user_email')).toBeNull();
+    // simulate a reload: memory gone, storage kept
+    useAuthStore.setState({ accessToken: null, isAuthenticated: false, userId: null });
+    useAuthStore.getState().loadFromStorage();
+    await flush();
+    await flush();
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it('logout clears the session marker so the next load does not ask', () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    useAuthStore.getState().setTokens(tokenFor('u1'), '', false);
+    useAuthStore.getState().logout();
+    expect(localStorage.getItem('oe_session_hint')).toBeNull();
+  });
+
+  it('does not ask the server when nobody signed in on this browser', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    useAuthStore.getState().loadFromStorage();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().sessionHandoffPending).toBe(false);
+  });
+
+  it('migrates a pre-cookie session once and wipes the stored tokens', async () => {
+    localStorage.setItem('oe_access_token', 'old-access');
+    localStorage.setItem('oe_refresh_token', 'old-refresh');
+    const fetchMock = okRefresh(tokenFor('u1'));
+    vi.stubGlobal('fetch', fetchMock);
+    useAuthStore.getState().loadFromStorage();
+    expect(localStorage.getItem('oe_access_token')).toBeNull();
+    expect(localStorage.getItem('oe_refresh_token')).toBeNull();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string).refresh_token).toBe('old-refresh');
+    await flush();
+    await flush();
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it('stays signed out when the cookie is rejected', async () => {
+    localStorage.setItem('oe_user_email', 'a@example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })));
+    useAuthStore.getState().loadFromStorage();
+    await flush();
+    await flush();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().sessionHandoffPending).toBe(false);
+  });
+
+  it('logout ends the session on the server, clears this tab and tells the others', () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    useAuthStore.getState().setTokens(tokenFor('u1'), '', true, 'a@example.com');
+    useAuthStore.getState().logout();
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain('/auth/logout/');
+    expect((init.headers as Record<string, string>)['X-OE-Cookie-Auth']).toBe(COOKIE_AUTH_HEADERS['X-OE-Cookie-Auth']);
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(localStorage.getItem('oe_user_email')).toBeNull();
+    expect(localStorage.getItem('oe_auth_event')).toMatch(/^logout:/);
+  });
+
+  it('a logout in another tab drops this tab’s token', () => {
+    useAuthStore.getState().setTokens(tokenFor('u1'), '', true, 'a@example.com');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'oe_auth_event', newValue: `logout:${Date.now()}` }));
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().accessToken).toBeNull();
   });
 
   describe('on a browser two people share', () => {
-    const tokenFor = (userId: string) => `header.${btoa(JSON.stringify({ sub: userId }))}.signature`;
-
-    it('reads the user id from the token and keeps it across a refresh and a reload', () => {
-      useAuthStore.getState().setTokens(tokenFor('user-a'), 'refresh-1', true, 'a@example.com');
-      expect(useAuthStore.getState().userId).toBe('user-a');
-      useAuthStore.getState().setTokens(tokenFor('user-a'), 'refresh-2', true, 'a@example.com');
-      expect(useAuthStore.getState().userId).toBe('user-a');
-      useAuthStore.getState().loadFromStorage();
+    it('reads the user id from the token and clears it on logout', () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+      useAuthStore.getState().setTokens(tokenFor('user-a'), '', true, 'a@example.com');
       expect(useAuthStore.getState().userId).toBe('user-a');
       useAuthStore.getState().logout();
       expect(useAuthStore.getState().userId).toBeNull();
     });
 
-    it('has no user id for a token that carries none', () => {
-      useAuthStore.getState().setTokens('access123', 'refresh456', true, 'test@example.com');
-      expect(useAuthStore.getState().userId).toBeNull();
-    });
-
     it('forgets the cached company profile on logout', () => {
-      useAuthStore.getState().setTokens(tokenFor('user-a'), 'refresh-1', true, 'a@example.com');
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+      useAuthStore.getState().setTokens(tokenFor('user-a'), '', true, 'a@example.com');
       localStorage.setItem(COMPANY_TYPE_STORAGE_KEY, 'general_contractor');
       useAuthStore.getState().logout();
       expect(localStorage.getItem(COMPANY_TYPE_STORAGE_KEY)).toBeNull();
     });
 
-    it('forgets it when another account signs in, and keeps it on a token refresh', () => {
-      useAuthStore.getState().setTokens(tokenFor('user-a'), 'refresh-1', true, 'a@example.com');
+    it('forgets it when another account signs in, and keeps it on a same-user refresh', () => {
+      useAuthStore.getState().setTokens(tokenFor('user-a'), '', true, 'a@example.com');
       localStorage.setItem(COMPANY_TYPE_STORAGE_KEY, 'general_contractor');
-      useAuthStore.getState().setTokens(tokenFor('user-a'), 'refresh-2', true, 'a@example.com');
+      useAuthStore.getState().setTokens(tokenFor('user-a'), '', true, 'a@example.com');
       expect(localStorage.getItem(COMPANY_TYPE_STORAGE_KEY)).toBe('general_contractor');
-      useAuthStore.getState().setTokens(tokenFor('user-b'), 'refresh-3', true, 'b@example.com');
+      useAuthStore.getState().setTokens(tokenFor('user-b'), '', true, 'b@example.com');
       expect(localStorage.getItem(COMPANY_TYPE_STORAGE_KEY)).toBeNull();
     });
   });
 
   describe('refreshAccessToken', () => {
-    afterEach(() => {
-      vi.unstubAllGlobals();
+    it('adopts the new access token from the cookie refresh', async () => {
+      useAuthStore.getState().setTokens(tokenFor('u1'), '', false, 'a@example.com');
+      vi.stubGlobal('fetch', okRefresh(tokenFor('u1') + 'x'));
+      const token = await useAuthStore.getState().refreshAccessToken();
+      expect(token).toBe(tokenFor('u1') + 'x');
+      expect(useAuthStore.getState().accessToken).toBe(token);
     });
 
-    it('returns null and does not log out when no refresh token is stored', async () => {
-      const token = await useAuthStore.getState().refreshAccessToken();
-      expect(token).toBeNull();
-    });
-
-    it('rotates tokens on success and keeps the remember=true tier', async () => {
-      useAuthStore.getState().setTokens('old_access', 'old_refresh', true, 'user@example.com');
-      const fetchMock = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ access_token: 'new_access', refresh_token: 'new_refresh' }),
-      });
-      vi.stubGlobal('fetch', fetchMock);
-
-      const token = await useAuthStore.getState().refreshAccessToken();
-
-      expect(token).toBe('new_access');
-      expect(useAuthStore.getState().accessToken).toBe('new_access');
-      // remember=true → tokens live in localStorage, not sessionStorage.
-      expect(localStorage.getItem('oe_access_token')).toBe('new_access');
-      expect(localStorage.getItem('oe_refresh_token')).toBe('new_refresh');
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock).toHaveBeenCalledWith(
-        '/api/v1/users/auth/refresh/',
-        expect.objectContaining({ method: 'POST' }),
-      );
-    });
-
-    it('returns null without mutating state when the refresh token is rejected (401)', async () => {
-      useAuthStore.getState().setTokens('old_access', 'bad_refresh', false, 'user@example.com');
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) }));
-
-      const token = await useAuthStore.getState().refreshAccessToken();
-
-      expect(token).toBeNull();
-      // Session is NOT torn down here — the API client decides to log out.
-      expect(useAuthStore.getState().accessToken).toBe('old_access');
+    it('returns null without tearing the session down when rejected', async () => {
+      useAuthStore.getState().setTokens(tokenFor('u1'), '', false, 'a@example.com');
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })));
+      expect(await useAuthStore.getState().refreshAccessToken()).toBeNull();
       expect(useAuthStore.getState().isAuthenticated).toBe(true);
     });
 
-    it('coalesces concurrent refreshes into a single network call', async () => {
-      useAuthStore.getState().setTokens('old_access', 'old_refresh', false, 'user@example.com');
-      const fetchMock = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ access_token: 'new_access', refresh_token: 'new_refresh' }),
-      });
-      vi.stubGlobal('fetch', fetchMock);
+    it('returns null on a network failure', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        throw new TypeError('offline');
+      }));
+      expect(await useAuthStore.getState().refreshAccessToken()).toBeNull();
+    });
 
+    it('coalesces concurrent refreshes into a single network call', async () => {
+      const fetchMock = okRefresh(tokenFor('u1'));
+      vi.stubGlobal('fetch', fetchMock);
       const [a, b, c] = await Promise.all([
         useAuthStore.getState().refreshAccessToken(),
         useAuthStore.getState().refreshAccessToken(),
         useAuthStore.getState().refreshAccessToken(),
       ]);
-
-      expect(a).toBe('new_access');
-      expect(b).toBe('new_access');
-      expect(c).toBe('new_access');
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(a).toBe(b);
+      expect(b).toBe(c);
     });
   });
 });

@@ -50,7 +50,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import Column, ForeignKey, MetaData, Table, event, false, or_, true
+from sqlalchemy import Column, ForeignKey, MetaData, Table, bindparam, event, false, or_, true
 from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,8 @@ PLATFORM_TABLES: Final[frozenset[str]] = frozenset(
         "oe_users_api_key",
         ACCOUNT_TABLE,
         "oe_accounts_membership",
+        # account-keyed by its own account_id; the accounts service filters it
+        "oe_accounts_invite",
     }
 )
 
@@ -388,6 +390,41 @@ def tenant_predicate(cls: Any, scope: RequestScope) -> Any:
     return or_(col == scope.account_id, col.is_(None))
 
 
+def _caller_account_value() -> str | None:
+    """The bound account as the filter's parameter value, read when a statement RUNS."""
+    account = current_account_id()
+    return str(account) if account is not None else None
+
+
+def scoped_read_criteria(cls: Any) -> Any:
+    """The read criteria the listener attaches for one mapped class.
+
+    One expression per class for EVERY caller; the account is a bound
+    parameter whose value is fetched from the request scope at execution time.
+    For a request with no account the parameter is NULL, and ``tenant_id =
+    NULL`` matches nothing: a strict table yields no rows and any other table
+    yields its unowned rows - the same answers :func:`tenant_predicate` gives.
+
+    Why not ``lambda cls: tenant_predicate(cls, scope)`` (the form until
+    2026-11-27): SQLAlchemy caches a loader-criteria lambda and afterwards only
+    re-reads the closure values it could track. Values produced inside a
+    called function are not tracked, so closure tracking had been switched
+    off - and the account of whoever ran the first filtered statement after
+    start-up stayed baked into that statement. Measured with the real
+    listener: first caller A, then caller B and an anonymous caller both ran
+    ``tenant_id = <A>``. This function closes over nothing, so there is
+    nothing to cache wrongly.
+    """
+    col = getattr(cls, TENANT_COLUMN, None)
+    if col is None:
+        return true()
+    mine = col == bindparam("oe_scope_account", callable_=_caller_account_value, type_=col.type, unique=True)
+    table_name = getattr(getattr(cls, "__table__", None), "name", "")
+    if table_name in STRICT_TABLES:
+        return mine
+    return or_(mine, col.is_(None))
+
+
 # ── Listeners ─────────────────────────────────────────────────────────────────
 
 _installed: set[int] = set()
@@ -438,10 +475,16 @@ def install_scope_listeners(session_class: type[Session], base: Any) -> None:
         scope = current_scope()
         if scope is None or scope.is_platform_admin:
             return
+        # The criteria carry no per-request value: the account is a parameter
+        # read when the statement runs (see scoped_read_criteria for what went
+        # wrong before). The lambda is only a doorway: SQLAlchemy instruments
+        # the names the outermost callable reads, so the work happens one call
+        # down, in a plain function. It closes over nothing, so there is no
+        # closure for tracking to follow.
         state.statement = state.statement.options(
             with_loader_criteria(
                 base,
-                lambda cls: tenant_predicate(cls, scope),
+                lambda cls: scoped_read_criteria(cls),
                 include_aliases=True,
                 track_closure_variables=False,
             )

@@ -47,9 +47,8 @@ from app.modules.qms.schemas import (
     PunchItemUpdate,
 )
 from app.modules.qms.service import QMSService
-from app.modules.users.models import User
 from app.modules.variations.models import VariationOrder
-from tests._pg import transactional_session
+from tests._pg import ensure_project, transactional_session
 
 PROJECT_ID = uuid.uuid4()
 
@@ -63,6 +62,8 @@ async def session() -> AsyncIterator[AsyncSession]:
     teardown, giving clean isolation. FKs are enforced natively by PostgreSQL.
     """
     async with transactional_session() as sess:
+        # Every QMS row keys ``project_id`` to the project table (v74/v76).
+        await ensure_project(sess, PROJECT_ID)
         yield sess
 
 
@@ -471,14 +472,8 @@ async def test_escalate_ncr_publishes_event(svc: QMSService) -> None:
     :class:`VariationOrder` in the same project; the QMS module does not
     fabricate one. The escalation links the NCR to that variation.
     """
-    # A real owner + project so the VariationOrder FK is satisfied
-    # (PostgreSQL enforces foreign keys natively).
-    owner = User(email=f"u{uuid.uuid4().hex[:6]}@test.com", hashed_password="x")
-    svc.session.add(owner)
-    await svc.session.flush()
-    project = Project(id=PROJECT_ID, name="Escalation Test", owner_id=owner.id)
-    svc.session.add(project)
-    await svc.session.flush()
+    # The project is a real row (the ``session`` fixture creates it), so the
+    # VariationOrder FK is satisfied - PostgreSQL enforces foreign keys natively.
 
     ncr = await svc.raise_ncr(
         NCRCreate(
@@ -936,12 +931,10 @@ async def _project_with_punch_costs(
     """Seed a real project plus punchlist rows of ``(cost, code, status)``."""
     from app.modules.punchlist.models import PunchItem
 
-    owner = User(email=f"u{uuid.uuid4().hex[:6]}@test.com", hashed_password="x")
-    svc.session.add(owner)
-    await svc.session.flush()
-    svc.session.add(
-        Project(id=PROJECT_ID, name="COPQ rework", owner_id=owner.id, currency=currency),
-    )
+    # The ``session`` fixture already created the project; give it the
+    # currency this case is about.
+    project = await svc.session.get(Project, PROJECT_ID)
+    project.currency = currency
     await svc.session.flush()
     for cost, code, status in rows:
         svc.session.add(
@@ -1131,7 +1124,7 @@ def test_permissions_register_does_not_raise() -> None:
 async def test_seed_qms_creates_demo_data(session: AsyncSession) -> None:
     from app.modules.qms.seed import seed_qms
 
-    result = await seed_qms(session)
+    result = await seed_qms(session, project_id=PROJECT_ID)
     assert "project_id" in result
     assert len(result["itp_item_ids"]) == 5  # type: ignore[arg-type]
     assert len(result["inspection_ids"]) == 3  # type: ignore[arg-type]
