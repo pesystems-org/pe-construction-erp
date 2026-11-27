@@ -584,7 +584,7 @@ function LeadsImportCsvSection() {
     const params = new URLSearchParams();
     if (developmentId) params.set('development_id', developmentId);
     if (dry) params.set('dry_run', 'true');
-    const token = localStorage.getItem('oe_access_token') || '';
+    const token = useAuthStore.getState().accessToken || '';
     const res = await fetch(
       `/api${API_BASE}/bulk/leads/bulk-import-csv/?${params.toString()}`,
       {

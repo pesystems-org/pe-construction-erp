@@ -16,6 +16,7 @@ import {
   type Page,
 } from '@/shared/lib/api';
 import { listRoster, type RosterMember } from '@/features/teams/api';
+import { useAuthStore } from '@/stores/useAuthStore';
 
 /* ── Types ─────────────────────────────────────────────────────────────── */
 
@@ -264,7 +265,7 @@ export async function bulkClose(
 export async function uploadPunchPhoto(id: string, file: File): Promise<PunchItem> {
   const formData = new FormData();
   formData.append('file', file);
-  const token = localStorage.getItem('oe_access_token');
+  const token = useAuthStore.getState().accessToken;
   const res = await fetch(`/api/v1/punchlist/items/${id}/photos/`, {
     method: 'POST',
     headers: {

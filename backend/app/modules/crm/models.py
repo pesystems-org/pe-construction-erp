@@ -50,7 +50,7 @@ class PipelineStage(Base):
 
     __tablename__ = "oe_crm_pipeline_stage"
 
-    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     default_probability_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
@@ -68,7 +68,7 @@ class WinLossReason(Base):
 
     __tablename__ = "oe_crm_win_loss_reason"
 
-    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     label: Mapped[str] = mapped_column(String(255), nullable=False)
     category: Mapped[str] = mapped_column(
         String(32),

@@ -42,7 +42,6 @@ class CloseoutPackage(Base):
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="Handover & Closeout Package")
     # residential / commercial / infrastructure / fitout / custom - drives the

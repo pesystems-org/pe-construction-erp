@@ -72,7 +72,7 @@ class CostItem(Base):
         ),
     )
 
-    code: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    code: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     descriptions: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
@@ -367,7 +367,7 @@ class CostRegionGate(Base):
 
     # ``id`` comes from Base like every other table; ``region`` is the unique
     # business key (one gate row per disabled region).
-    region: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    region: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     # UUID strings of rows already is_active=False at disable time.
     pre_inactive_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     disabled_at: Mapped[datetime] = mapped_column(

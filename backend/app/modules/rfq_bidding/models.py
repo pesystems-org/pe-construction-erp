@@ -410,7 +410,6 @@ class RFQAward(Base):
         GUID(),
         ForeignKey("oe_rfq_rfq.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     bid_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),

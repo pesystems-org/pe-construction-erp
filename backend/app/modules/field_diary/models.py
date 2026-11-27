@@ -197,7 +197,6 @@ class DiaryAttachment(Base):
         GUID(),
         ForeignKey("oe_field_diary_entry.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Filename as supplied by the client - purely informational. The
     # router never trusts this to build a path (path-traversal guard).
@@ -347,7 +346,6 @@ class FieldMagicLink(Base):
         String(128),
         nullable=False,
         unique=True,
-        index=True,
     )
     # SHA-256 of the 6-digit PIN. The plaintext is shown to the field
     # worker via the same SMS as a separate line ("PIN: 482910").
@@ -411,7 +409,6 @@ class FieldSyncLedger(Base):
     client_op_id: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
-        index=True,
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
@@ -484,7 +481,6 @@ class FieldSession(Base):
         String(128),
         nullable=False,
         unique=True,
-        index=True,
     )
     # Pin-hash carried over from the consumed magic-link so subsequent
     # requests can present the same PIN header against the same session.

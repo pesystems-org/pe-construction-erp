@@ -24,7 +24,6 @@ class AISettings(Base):
         GUID(),
         nullable=False,
         unique=True,
-        index=True,
     )
     anthropic_api_key: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
     openai_api_key: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)

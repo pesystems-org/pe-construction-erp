@@ -60,7 +60,7 @@ class Development(Base):
         nullable=False,
         index=True,
     )
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Type of development (residential, mixed_use, commercial, ...). Free-form
@@ -936,7 +936,6 @@ class PaymentSchedule(Base):
         GUID(),
         ForeignKey("oe_property_dev_sales_contract.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="")
@@ -1139,7 +1138,7 @@ class Broker(Base):
     # cross-module convention used elsewhere in property_dev.
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
-    license_number: Mapped[str] = mapped_column(String(120), nullable=False, default="", index=True)
+    license_number: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     # ISO 3166-2 region (e.g. "AE-DU", "RU-MOW"); broader than ISO 3166-1.
     jurisdiction: Mapped[str] = mapped_column(String(16), nullable=False, default="", index=True)
     contact_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
@@ -1736,7 +1735,6 @@ class PortalToken(Base):
         default="",
         server_default="",
         unique=True,
-        index=True,
     )
     issued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -77,7 +77,7 @@ class Methodology(Base):
     )
 
     # Stable machine identifier (e.g. "uzbekistan", "germany", "railway").
-    slug: Mapped[str] = mapped_column(String(80), nullable=False, unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
     # 'builtin' | 'project' | 'pack' - where this methodology originates.
     scope: Mapped[str] = mapped_column(String(20), nullable=False, server_default="builtin")
     # Cross-module project reference (plain string per convention); set only for
@@ -173,7 +173,7 @@ class AnalyticDimension(Base):
     )
 
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    methodology_slug: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    methodology_slug: Mapped[str | None] = mapped_column(String(80), nullable=True)
     key: Mapped[str] = mapped_column(String(80), nullable=False)
     label: Mapped[str] = mapped_column(String(255), nullable=False)
     # 'tree' | 'flat'.
@@ -219,13 +219,11 @@ class AnalyticDimensionValue(Base):
         GUID(),
         ForeignKey("oe_analytic_dimension.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
         ForeignKey("oe_analytic_dimension_value.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     code: Mapped[str] = mapped_column(String(80), nullable=False)
     label: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -278,18 +276,16 @@ class PositionDimensionValue(Base):
     )
 
     # Cross-module reference to oe_boq_position (plain string per convention).
-    position_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    position_id: Mapped[str] = mapped_column(String(36), nullable=False)
     dimension_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_analytic_dimension.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     value_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_analytic_dimension_value.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
 
     def __repr__(self) -> str:
@@ -307,7 +303,7 @@ class FundingSource(Base):
     __tablename__ = "oe_funding_source"
     __table_args__ = (Index("ix_funding_source_project_id", "project_id"),)
 
-    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     code: Mapped[str] = mapped_column(String(80), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")

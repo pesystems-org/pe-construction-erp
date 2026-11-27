@@ -170,7 +170,6 @@ class CdeSettings(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Free-text ISO 19650 naming convention / pattern the project agreed (e.g.
     # "Project-Originator-Functional-Spatial-Form-Discipline-Number"). Empty

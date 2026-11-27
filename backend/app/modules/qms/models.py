@@ -284,7 +284,6 @@ class QMSHoldPointRelease(Base):
         ForeignKey("oe_qms_inspection.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
     released_by: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     released_at: Mapped[str | None] = mapped_column(String(32), nullable=True)

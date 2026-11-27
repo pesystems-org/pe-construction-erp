@@ -82,7 +82,6 @@ class EInvoiceSettings(Base):
         nullable=False,
         default=DEFAULT_SCOPE,
         server_default=DEFAULT_SCOPE,
-        index=True,
     )
 
     # Seller trade party (BG-4).

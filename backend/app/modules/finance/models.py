@@ -48,7 +48,7 @@ class Invoice(Base):
     # the invoice straight back to its claim. Plain GUID (no cross-module FK):
     # the claim lives in another module and may be deleted while the AR invoice
     # and its payment history survive. NULL on every non-claim invoice.
-    source_claim_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    source_claim_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     # The procurement purchase order a supplier invoice bills against. Optional:
     # plenty of payables have no order behind them. Plain GUID with no
     # cross-module FK, the same as ``source_claim_id``: procurement is an
@@ -161,7 +161,7 @@ class Payment(Base):
     reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # R7: idempotency key - caller supplies a unique token per payment
     # attempt; second POST with same key returns the existing row.
-    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # R7: is_refund flag - stored separately from amount sign so the positive
     # amount validator on PaymentCreate can remain in place.
     is_refund: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=False, server_default="0")
@@ -180,7 +180,7 @@ class Payment(Base):
     # The certified progress claim this payment settles, when it originated
     # from one. Plain GUID (no cross-module FK) - same rationale as
     # ``Invoice.source_claim_id``. NULL for ordinary non-claim payments.
-    source_claim_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    source_claim_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     # ISO date on which the withheld retainage becomes releasable (typically
     # the contract's retention-release event date, e.g. practical completion).
     # NULL when no retention was withheld or no release date is known yet.

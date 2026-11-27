@@ -408,7 +408,6 @@ class DiaryArchiveSignature(Base):
         GUID(),
         ForeignKey("oe_daily_diary_diary.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     signed_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)

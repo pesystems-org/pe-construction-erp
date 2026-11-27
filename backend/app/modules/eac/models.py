@@ -439,7 +439,7 @@ class EacRunResultItem(Base):
         nullable=True,
         doc="Per-element error message (FR-1.11 partial errors)",
     )
-    tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
 
     # Relationships
     run: Mapped[EacRun] = relationship(back_populates="result_items")
@@ -502,7 +502,7 @@ class EacGlobalVariable(Base):
         default=False,
         server_default="0",
     )
-    tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
 
     def __repr__(self) -> str:
         return f"<EacGlobalVariable {self.scope}:{self.name} type={self.value_type}>"
@@ -635,7 +635,6 @@ class EacParameterAlias(Base):
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
         nullable=True,
-        index=True,
         doc="Tenant for tenant-scoped aliases; NULL for global built-ins.",
     )
 

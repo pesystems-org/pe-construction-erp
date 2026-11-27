@@ -51,7 +51,7 @@ class CadExtractionSession(Base):
 
     __tablename__ = "oe_takeoff_cad_session"
 
-    session_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    session_id: Mapped[str] = mapped_column(String(255), unique=True)
     user_id: Mapped[str] = mapped_column(String(255), default="")
     filename: Mapped[str] = mapped_column(String(500), nullable=False)
     file_format: Mapped[str] = mapped_column(String(20), nullable=False)  # rvt, ifc, dwg, dgn
@@ -305,13 +305,12 @@ class AiTakeoffRun(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     document_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     page: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # scale | rooms | symbols | full
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="rooms", server_default="rooms")
-    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
     created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     # FSM: queued | rasterizing | reading | validating | review | applied |
     # failed | cancelled

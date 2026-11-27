@@ -203,7 +203,7 @@ class DataRepairLedger(Base):
 
     __tablename__ = _LEDGER_TABLE
 
-    repair_id: Mapped[str] = mapped_column(String(120), nullable=False, unique=True, index=True)
+    repair_id: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     #: How many boots have run this repair. A count far above 1 while
     #: ``rows_changed_total`` still equals the first run's count is what a
     #: healthy idempotent repair looks like.

@@ -88,7 +88,6 @@ class DocumentShareLink(Base):
         String(64),
         nullable=False,
         unique=True,
-        index=True,
     )
     password_hash: Mapped[str | None] = mapped_column(
         String(255),

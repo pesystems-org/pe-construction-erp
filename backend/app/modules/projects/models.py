@@ -277,7 +277,6 @@ class ProjectStatusHistory(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Null = the initial status recorded when the project was created.
     from_status: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -424,7 +423,6 @@ class MatchProjectSettings(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     target_language: Mapped[str] = mapped_column(
         String(8),
@@ -499,14 +497,12 @@ class ProjectProfile(Base):
     __tablename__ = "oe_project_profile"
     __table_args__ = (
         UniqueConstraint("project_id", name="uq_project_profile_project"),
-        Index("ix_project_profile_project", "project_id"),
     )
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     preset: Mapped[str] = mapped_column(
         String(64),
@@ -592,7 +588,6 @@ class ProjectModule(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     module_name: Mapped[str] = mapped_column(String(64), nullable=False)
     enabled: Mapped[bool] = mapped_column(

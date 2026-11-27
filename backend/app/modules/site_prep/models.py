@@ -48,7 +48,6 @@ class SitePrepPlan(Base):
     __tablename__ = "oe_site_prep_plan"
     __table_args__ = (
         UniqueConstraint("project_id", name="uq_site_prep_plan_project"),
-        Index("ix_site_prep_plan_project", "project_id"),
     )
 
     project_id: Mapped[uuid.UUID] = mapped_column(

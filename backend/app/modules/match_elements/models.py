@@ -53,7 +53,6 @@ class MatchSession(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Optional binding to a specific BIM model. NULL = "all models in the
     # project" (legacy behaviour); set = scope groups to that model only.
@@ -282,7 +281,6 @@ class MatchTemplate(Base):
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
         nullable=True,
-        index=True,
     )
     signature: Mapped[str] = mapped_column(String(64), nullable=False)
     # Human-readable label for the library UI ("IfcWall · Stahlbeton · 240mm").
@@ -500,7 +498,6 @@ class MatchStageState(Base):
         GUID(),
         ForeignKey("oe_match_elements_session.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     stage_name: Mapped[str] = mapped_column(String(32), nullable=False)
     # pending | running | done | error | skipped

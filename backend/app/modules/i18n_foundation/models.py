@@ -53,7 +53,7 @@ class Country(Base):
 
     __tablename__ = "oe_i18n_country"
 
-    iso_code: Mapped[str] = mapped_column(String(2), unique=True, index=True, nullable=False)
+    iso_code: Mapped[str] = mapped_column(String(2), unique=True, nullable=False)
     iso_code_3: Mapped[str | None] = mapped_column(String(3), nullable=True)
     name_en: Mapped[str] = mapped_column(String(255), nullable=False)  # Denormalized for fast queries
     name_translations: Mapped[dict] = mapped_column(  # type: ignore[assignment]

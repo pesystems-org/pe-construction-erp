@@ -171,7 +171,6 @@ class ActivityLog(Base):
     actor_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
         nullable=True,
-        index=True,
     )
     entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
     entity_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

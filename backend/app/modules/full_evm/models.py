@@ -276,7 +276,6 @@ class EVMBaselinePeriod(Base):
     __table_args__ = (
         UniqueConstraint("baseline_id", "ordinal", name="uq_full_evm_period_baseline_ordinal"),
         UniqueConstraint("baseline_id", "period_end", name="uq_full_evm_period_baseline_end"),
-        Index("ix_full_evm_period_baseline_end", "baseline_id", "period_end"),
     )
 
     baseline_id: Mapped[uuid.UUID] = mapped_column(

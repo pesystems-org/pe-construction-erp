@@ -478,7 +478,6 @@ class EacScheduleLink(Base):
         GUID(),
         ForeignKey("oe_schedule_activity.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     rule_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),

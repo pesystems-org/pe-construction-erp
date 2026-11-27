@@ -35,7 +35,6 @@ class CollabLock(Base):
         UniqueConstraint("entity_type", "entity_id", name="uq_collab_lock_entity"),
         Index("ix_collab_lock_expires", "expires_at"),
         Index("ix_collab_lock_user", "user_id"),
-        Index("ix_collab_lock_entity_lookup", "entity_type", "entity_id"),
     )
 
     # Multi-tenant scope.  Nullable because the current user model has no

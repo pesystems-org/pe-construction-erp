@@ -251,6 +251,11 @@ def ensure_tenant_columns(base: Any) -> int:
     """
     from app.database import GUID
 
+    # Only a declarative base has mappers to extend. The schema heal is duck-typed
+    # (anything with ``.metadata``), and its tests drive it with a bare metadata
+    # holder; augmenting that would invent columns the test never declared.
+    if getattr(base, "registry", None) is None:
+        return 0
     if id(base.metadata) in _augmented:
         return 0
     import_all_models()

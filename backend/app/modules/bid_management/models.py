@@ -227,7 +227,6 @@ class BidSubmission(Base):
         ForeignKey("oe_bid_management_invitation.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
     bidder_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
@@ -373,7 +372,6 @@ class BidComparison(Base):
         ForeignKey("oe_bid_management_package.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
     computed_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     normalized_low: Mapped[str] = mapped_column(
@@ -477,7 +475,6 @@ class BidAward(Base):
         ForeignKey("oe_bid_management_package.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
     awarded_bidder_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),

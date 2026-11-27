@@ -79,9 +79,8 @@ class AiEstimatorRun(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
     # Human-facing label for the run list. Auto-derived from the source when
     # the user does not name it.
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -384,7 +383,6 @@ class AiEstimatorStep(Base):
         GUID(),
         ForeignKey("oe_ai_estimator_run.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # source | grouping | matching | assembly
     stage: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -440,8 +438,7 @@ class AiEstimatorIntake(Base):
         GUID(),
         ForeignKey("oe_ai_estimator_run.id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
-        index=True,
+        # uniqueness lives in ix_ai_estimator_intake_run (unique) in __table_args__
     )
     # "ai" | "offline" - whether the dialogue is LLM-phrased or a curated form.
     mode: Mapped[str] = mapped_column(

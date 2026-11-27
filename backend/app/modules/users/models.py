@@ -22,7 +22,7 @@ class User(Base):
 
     __tablename__ = "oe_users_user"
 
-    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     role: Mapped[str] = mapped_column(String(50), nullable=False, default="editor")
@@ -48,7 +48,7 @@ class User(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # OIDC subject identifier (Keycloak / any OIDC provider). Set on first
     # OIDC login and used to match returning OIDC users to local accounts.
-    oidc_sub: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True, index=True)
+    oidc_sub: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True)
     oidc_issuer: Mapped[str | None] = mapped_column(String(500), nullable=True)
     metadata_: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         "metadata",
@@ -174,7 +174,7 @@ class UserSession(Base):
     # future change of generator does not need a migration. Unique because it
     # names one session, indexed because every authenticated request looks a
     # token up by it.
-    sid: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    sid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_users_user.id", ondelete="CASCADE"),

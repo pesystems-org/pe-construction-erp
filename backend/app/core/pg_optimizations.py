@@ -205,7 +205,8 @@ def _ensure_performance_indexes(target, connection, **kw):  # noqa: ANN001, ANN2
             "CREATE INDEX IF NOT EXISTS ix_oe_boq_position_norm_jifwr ON oe_boq_position ((metadata->>'norm_jifwr'))",
             "CREATE INDEX IF NOT EXISTS ix_oe_costs_item_active_num_rate ON oe_costs_item (is_active, oe_try_numeric(rate)) WHERE is_active = true",
             "CREATE INDEX IF NOT EXISTS ix_oe_boq_position_boq_num_rate ON oe_boq_position (boq_id, oe_try_numeric(unit_rate))",
-            "CREATE INDEX IF NOT EXISTS ix_oe_norm_resrec_jifwr_ord ON oe_norm_resrec (jifwr, ordinal)",
+            # (jifwr, ordinal) is already indexed by the unique constraint uq_oe_norm_resrec_jifwr;
+            # a plain copy here was a duplicate every write paid for (audit 2026-11-27).
         ):
             try:
                 connection.exec_driver_sql(ddl)

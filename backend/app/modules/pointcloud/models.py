@@ -295,7 +295,6 @@ class ScanRegistration(Base):
         GUID(),
         ForeignKey("oe_pointcloud_scan_dataset.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # What the scan was aligned to. Free-form polymorphic reference resolved by
     # the service: a BIM model id, a prior scan id, or a named datum. Kept as a

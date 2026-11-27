@@ -74,7 +74,6 @@ class ProductionNorm(Base):
     work_key: Mapped[str] = mapped_column(
         String(120),
         unique=True,
-        index=True,
         nullable=False,
         doc="Stable lookup key for the work item, e.g. 'plastering_internal'.",
     )

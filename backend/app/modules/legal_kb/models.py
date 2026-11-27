@@ -67,5 +67,5 @@ class LegalChunk(Base):
     section: Mapped[str | None] = mapped_column(String(255), nullable=True)
     seq: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
-    sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())

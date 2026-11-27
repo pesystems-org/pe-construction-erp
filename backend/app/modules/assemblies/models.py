@@ -28,7 +28,7 @@ class Assembly(Base):
 
     __tablename__ = "oe_assemblies_assembly"
 
-    code: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    code: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     unit: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -174,7 +174,7 @@ class AssemblyTemplate(Base):
 
     __tablename__ = "oe_assemblies_template"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     name_translations: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
     )

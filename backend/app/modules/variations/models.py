@@ -586,7 +586,6 @@ class FinalAccount(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     original_contract_value: Mapped[Decimal] = mapped_column(MoneyType(), nullable=False, default=Decimal("0"))
     variations_total: Mapped[Decimal] = mapped_column(MoneyType(), nullable=False, default=Decimal("0"))

@@ -586,7 +586,6 @@ class QuantityLink(Base):
         GUID(),
         ForeignKey("oe_boq_boq.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     model_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),

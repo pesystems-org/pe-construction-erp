@@ -43,7 +43,7 @@ class EquipmentType(Base):
 
     __tablename__ = "oe_equipment_type"
 
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     category: Mapped[str] = mapped_column(String(50), nullable=False, default="other")
     default_service_interval_hours: Mapped[Decimal | None] = mapped_column(
@@ -73,7 +73,7 @@ class Equipment(Base):
         Index("ix_oe_equipment_equipment_type", "type_code"),
     )
 
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     type_code: Mapped[str] = mapped_column(String(50), nullable=False, default="other")
     manufacturer: Mapped[str | None] = mapped_column(String(255), nullable=True)

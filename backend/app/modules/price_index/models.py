@@ -39,7 +39,6 @@ class CostIndexSeries(Base):
         String(255),
         nullable=False,
         unique=True,
-        index=True,
         default="",
         server_default="",
     )
@@ -109,7 +108,6 @@ class LocationFactor(Base):
         String(64),
         nullable=False,
         unique=True,
-        index=True,
         default="",
         server_default="",
     )

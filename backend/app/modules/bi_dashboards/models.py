@@ -56,7 +56,6 @@ class KPIDefinition(Base):
         String(64),
         nullable=False,
         unique=True,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(
@@ -283,7 +282,6 @@ class ReportDefinition(Base):
         String(64),
         nullable=False,
         unique=True,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(

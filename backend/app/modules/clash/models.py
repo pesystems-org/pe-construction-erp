@@ -378,7 +378,6 @@ class ClashIssue(Base):
         ),
         Index("ix_clash_issue_project", "project_id"),
         Index("ix_clash_issue_project_status", "project_id", "status"),
-        Index("ix_clash_issue_project_sig", "project_id", "signature_hash"),
     )
 
     project_id: Mapped[uuid.UUID] = mapped_column(
@@ -449,11 +448,6 @@ class ClashSuppression(Base):
             name="uq_clash_suppression_project_sig",
         ),
         Index("ix_clash_suppression_project", "project_id"),
-        Index(
-            "ix_clash_suppression_project_sig",
-            "project_id",
-            "signature_hash",
-        ),
     )
 
     project_id: Mapped[uuid.UUID] = mapped_column(

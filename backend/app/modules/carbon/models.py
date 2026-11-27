@@ -38,7 +38,7 @@ class EPDRecord(Base):
 
     __tablename__ = "oe_carbon_epd_record"
 
-    epd_id: Mapped[str] = mapped_column(String(120), nullable=False, unique=True, index=True)
+    epd_id: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     source: Mapped[str] = mapped_column(String(50), nullable=False, default="custom", index=True)
     material_class: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
     product_name: Mapped[str] = mapped_column(String(500), nullable=False)

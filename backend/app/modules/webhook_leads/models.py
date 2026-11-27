@@ -43,7 +43,7 @@ class WebhookSource(Base):
     # Optional delivery-project scope. Plain GUID, no DB FK (see header).
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     # api_key | hmac | jwt
     auth_method: Mapped[str] = mapped_column(String(16), nullable=False, default="api_key", server_default="api_key")
     # SHA-256 hex digest of the shared secret / api key - never the plaintext.

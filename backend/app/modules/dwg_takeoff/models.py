@@ -232,7 +232,6 @@ class DwgEntityGroup(Base):
         GUID(),
         ForeignKey("oe_dwg_takeoff_drawing.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     entity_ids: Mapped[list] = mapped_column(  # type: ignore[assignment]

@@ -56,7 +56,6 @@ class PrelimItem(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     label: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     category: Mapped[str] = mapped_column(

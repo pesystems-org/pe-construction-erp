@@ -40,7 +40,7 @@ class Account(Base):
 
     __tablename__ = "oe_accounts_account"
 
-    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=ACCOUNT_STATUS_ACTIVE, server_default=ACCOUNT_STATUS_ACTIVE
@@ -75,7 +75,7 @@ class AccountMembership(Base):
         GUID(), ForeignKey("oe_accounts_account.id", ondelete="CASCADE"), nullable=False, index=True
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
-        GUID(), ForeignKey("oe_users_user.id", ondelete="CASCADE"), nullable=False, index=True
+        GUID(), ForeignKey("oe_users_user.id", ondelete="CASCADE"), nullable=False
     )
     role_in_account: Mapped[str] = mapped_column(
         String(16), nullable=False, default=MEMBERSHIP_ROLE_MEMBER, server_default=MEMBERSHIP_ROLE_MEMBER

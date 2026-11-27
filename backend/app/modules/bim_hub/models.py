@@ -59,6 +59,7 @@ class BIMModel(Base):
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
+        ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -243,7 +244,9 @@ class BIMQuantityMap(Base):
     # IS NULL global-template branch), and ``list_active`` filters on both
     # during element mapping. The table carried no index at all before.
     org_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("oe_projects_project.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     name_translations: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     element_type_filter: Mapped[str | None] = mapped_column(String(100), nullable=True)
@@ -329,8 +332,8 @@ class BIMElementGroup(Base):
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
+        ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     model_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
@@ -403,8 +406,8 @@ class BIMFederation(Base):
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
+        ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -466,13 +469,11 @@ class BIMFederationModel(Base):
         GUID(),
         ForeignKey("oe_bim_federation.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     bim_model_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_bim_model.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Canonical discipline tag for the role this model plays inside the
     # federation. Free-form string with a documented allow-list (the

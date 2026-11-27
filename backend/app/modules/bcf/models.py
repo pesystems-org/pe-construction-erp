@@ -62,7 +62,6 @@ class BCFTopic(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Optional link to a BIM model (no hard FK - bim_hub may be disabled).
     bim_model_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
@@ -130,7 +129,6 @@ class BCFComment(Base):
         GUID(),
         ForeignKey("oe_bcf_topic.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     comment_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     author: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -175,7 +173,6 @@ class BCFViewpoint(Base):
         GUID(),
         ForeignKey("oe_bcf_topic.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     vp_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # "perspective" | "orthogonal" | "" (no camera).

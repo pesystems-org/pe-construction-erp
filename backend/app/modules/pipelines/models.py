@@ -63,9 +63,8 @@ class Pipeline(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=True,
-        index=True,
     )
-    tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     # The editor graph: {"nodes":[{id,type,params,position}], "edges":[...]}.
     graph: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
@@ -104,10 +103,9 @@ class PipelineRun(Base):
         GUID(),
         ForeignKey("oe_pipeline.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # Pointer into oe_job_run - the durable run lifecycle lives there.
-    job_run_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    job_run_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     # Frozen copy of pipeline.graph at submit time (immutable history).
     graph_snapshot: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
@@ -116,8 +114,8 @@ class PipelineRun(Base):
     trigger: Mapped[dict] = mapped_column(  # type: ignore[assignment]
         JSON, nullable=False, default=dict, server_default="{}"
     )
-    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
-    tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
 
     def __repr__(self) -> str:
@@ -146,7 +144,6 @@ class PipelineNodeState(Base):
         GUID(),
         ForeignKey("oe_pipeline_run.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     node_id: Mapped[str] = mapped_column(String(128), nullable=False)
     node_type: Mapped[str] = mapped_column(String(64), nullable=False)

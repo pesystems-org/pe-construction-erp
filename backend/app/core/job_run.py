@@ -106,7 +106,6 @@ class JobRun(Base):
         String(255),
         nullable=True,
         unique=True,
-        index=True,
         doc="Optional caller-supplied de-duplication token.",
     )
     celery_task_id: Mapped[str | None] = mapped_column(

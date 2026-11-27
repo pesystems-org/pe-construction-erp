@@ -49,7 +49,7 @@ class Resource(Base):
 
     __tablename__ = "oe_resources_resource"
 
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     resource_type: Mapped[str] = mapped_column(
         String(32),
@@ -105,7 +105,7 @@ class Skill(Base):
 
     __tablename__ = "oe_resources_skill"
 
-    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     category: Mapped[str] = mapped_column(
         String(32),

@@ -40,7 +40,6 @@ class PortalUser(Base):
     email: Mapped[str] = mapped_column(
         String(255),
         unique=True,
-        index=True,
         nullable=False,
     )
     full_name: Mapped[str] = mapped_column(
@@ -169,7 +168,6 @@ class PortalSession(Base):
         String(128),
         nullable=False,
         unique=True,
-        index=True,
     )
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -218,7 +216,6 @@ class PortalMagicLink(Base):
         String(128),
         nullable=False,
         unique=True,
-        index=True,
     )
     purpose: Mapped[str] = mapped_column(
         String(32),

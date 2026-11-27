@@ -60,5 +60,5 @@ class KBChunk(Base):
     row_lo: Mapped[int | None] = mapped_column(Integer, nullable=True)
     row_hi: Mapped[int | None] = mapped_column(Integer, nullable=True)
     text: Mapped[str] = mapped_column(Text)
-    sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())

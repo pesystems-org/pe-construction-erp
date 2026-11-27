@@ -7,6 +7,7 @@
  */
 
 import { apiGet, apiPost, apiPut, apiPatch, apiDelete, getAuthToken } from '@/shared/lib/api';
+import { useAuthStore } from '@/stores/useAuthStore';
 
 /* ── Types ─────────────────────────────────────────────────────────────── */
 
@@ -955,7 +956,7 @@ export function wontFixSnag(id: string, fix_notes?: string): Promise<Snag> {
 export async function uploadSnagPhoto(id: string, file: File): Promise<Snag> {
   const formData = new FormData();
   formData.append('file', file);
-  const token = localStorage.getItem('oe_access_token');
+  const token = useAuthStore.getState().accessToken;
   const res = await fetch(`/api${BASE}/snags/${id}/photos/`, {
     method: 'POST',
     headers: {

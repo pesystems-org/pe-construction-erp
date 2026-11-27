@@ -66,7 +66,6 @@ class GeoAnchor(Base):
         GUID(),
         ForeignKey("oe_projects_project.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     # WGS84 latitude / longitude in decimal degrees. ``Decimal(10, 7)``
     # holds 1.1 cm precision at the equator - more than enough for
@@ -702,7 +701,6 @@ class GeocodeCache(Base):
         nullable=False,
         default="",
         server_default="",
-        index=True,
     )
     query_text: Mapped[str] = mapped_column(
         String(500),

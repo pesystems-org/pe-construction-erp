@@ -56,7 +56,7 @@ class Vendor(Base):
 
     __tablename__ = "oe_supplier_catalogs_vendor"
 
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     legal_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     tax_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
@@ -118,7 +118,7 @@ class ItemCategory(Base):
 
     __tablename__ = "oe_supplier_catalogs_item_category"
 
-    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(),
@@ -138,7 +138,7 @@ class CatalogItem(Base):
 
     __tablename__ = "oe_supplier_catalogs_catalog_item"
 
-    sku: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    sku: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     category_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -269,7 +269,7 @@ class PurchaseRequisition(Base):
 
     __tablename__ = "oe_supplier_catalogs_pr"
 
-    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     project_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False, index=True)
     requested_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     requested_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -347,7 +347,7 @@ class SupplierPurchaseOrder(Base):
 
     __tablename__ = "oe_supplier_catalogs_po"
 
-    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     vendor_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_supplier_catalogs_vendor.id", ondelete="RESTRICT"),
@@ -448,7 +448,7 @@ class SupplierGoodsReceipt(Base):
 
     __tablename__ = "oe_supplier_catalogs_gr"
 
-    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    number: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     po_id: Mapped[uuid.UUID] = mapped_column(
         GUID(),
         ForeignKey("oe_supplier_catalogs_po.id", ondelete="CASCADE"),
@@ -704,7 +704,7 @@ class Warehouse(Base):
 
     __tablename__ = "oe_supplier_catalogs_warehouse"
 
-    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     project_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True, index=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -953,7 +953,6 @@ class TolerianceProfile(Base):
         String(64),
         nullable=False,
         unique=True,
-        index=True,
     )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Price tolerance: an absolute floor and a percentage, whichever is wider.

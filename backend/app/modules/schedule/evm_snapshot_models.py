@@ -36,7 +36,6 @@ from decimal import Decimal
 from sqlalchemy import (
     DateTime,
     ForeignKey,
-    Index,
     Numeric,
     String,
     UniqueConstraint,
@@ -61,7 +60,6 @@ class ScheduleEvmSnapshot(Base):
         # One snapshot per (schedule, data date): a re-record at the same data
         # date upserts this row instead of duplicating the trend point.
         UniqueConstraint("schedule_id", "data_date", name="uq_sched_evm_snapshot_sched_date"),
-        Index("ix_sched_evm_snapshot_schedule_date", "schedule_id", "data_date"),
     )
 
     schedule_id: Mapped[uuid.UUID] = mapped_column(
