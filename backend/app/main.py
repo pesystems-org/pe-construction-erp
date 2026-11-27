@@ -109,7 +109,7 @@ from app.core.self_upgrade import (
 )
 from app.dependencies import (
     OptionalUserPayload,
-    RequireRole,
+    RequirePlatformAdmin,
     get_current_user_id,
     rls_request_context,
     scope_request_context,
@@ -3860,7 +3860,7 @@ def create_app() -> FastAPI:
     @app.post(
         "/api/system/upgrade",
         tags=["System"],
-        dependencies=[Depends(RequireRole("admin"))],
+        dependencies=[Depends(RequirePlatformAdmin())],
         response_model=None,
         status_code=status.HTTP_202_ACCEPTED,
     )
@@ -3979,7 +3979,7 @@ def create_app() -> FastAPI:
     @app.get(
         "/api/system/upgrade/status",
         tags=["System"],
-        dependencies=[Depends(RequireRole("admin"))],
+        dependencies=[Depends(RequirePlatformAdmin())],
     )
     async def upgrade_status() -> dict[str, Any]:
         """How the upgrade this process started is going, or how it went.
@@ -4298,7 +4298,7 @@ def create_app() -> FastAPI:
     @app.delete(
         "/api/demo/uninstall/{demo_id}",
         tags=["System"],
-        dependencies=[Depends(RequireRole("admin"))],
+        dependencies=[Depends(RequirePlatformAdmin())],
     )
     async def uninstall_demo(
         demo_id: str,
@@ -4330,7 +4330,7 @@ def create_app() -> FastAPI:
     @app.delete(
         "/api/demo/clear-all",
         tags=["System"],
-        dependencies=[Depends(RequireRole("admin"))],
+        dependencies=[Depends(RequirePlatformAdmin())],
     )
     async def clear_all_demos(
         _user_id: str = Depends(get_current_user_id),

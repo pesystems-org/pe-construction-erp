@@ -47,6 +47,7 @@ from app.dependencies import (
     CurrentUserId,
     CurrentUserPayload,
     RequirePermission,
+    RequirePlatformAdmin,
     RequireRole,
     SessionDep,
     SettingsDep,
@@ -378,13 +379,13 @@ async def get_demo_login_setting() -> DemoLoginSettingResponse:
 @router.put(
     "/auth/demo-login/settings/",
     response_model=DemoLoginSettingResponse,
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 @router.put(
     "/auth/demo-login/settings",
     response_model=DemoLoginSettingResponse,
     include_in_schema=False,
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def put_demo_login_setting(body: DemoLoginSettingUpdate) -> DemoLoginSettingResponse:
     """Admin only: switch the public demo login on or off.

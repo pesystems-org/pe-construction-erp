@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.core.module_loader import module_loader
-from app.dependencies import RequirePermission, get_current_user_payload
+from app.dependencies import RequirePermission, RequirePlatformAdmin, get_current_user_payload
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,7 @@ async def get_module_detail(module_name: str) -> dict[str, Any]:
 # delegated to a manager. Ask for the key that exists.
 @router.post(
     "/{module_name}/enable",
-    dependencies=[Depends(RequirePermission("system.modules.enable"))],
+    dependencies=[Depends(RequirePermission("system.modules.enable")), Depends(RequirePlatformAdmin())],
 )
 async def enable_module(module_name: str, request: Request) -> dict[str, Any]:
     """Enable a module (admin only)."""
@@ -76,7 +76,7 @@ async def enable_module(module_name: str, request: Request) -> dict[str, Any]:
 
 @router.post(
     "/{module_name}/disable",
-    dependencies=[Depends(RequirePermission("system.modules.disable"))],
+    dependencies=[Depends(RequirePermission("system.modules.disable")), Depends(RequirePlatformAdmin())],
 )
 async def disable_module(module_name: str, request: Request) -> dict[str, Any]:
     """Disable a module (admin only). Fails if other enabled modules depend on it."""

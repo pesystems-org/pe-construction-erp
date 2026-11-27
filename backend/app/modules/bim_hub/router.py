@@ -80,7 +80,7 @@ from app.core.storage import resolve_data_dir as _resolve_data_dir
 from app.core.upload_guards import reject_if_xlsx_bomb
 from app.core.upload_streaming import StreamedUpload, stream_upload_to_temp
 from app.core.validation.messages import translate
-from app.dependencies import CurrentUserId, RequirePermission, RequireRole, SessionDep, accessible_project_ids
+from app.dependencies import CurrentUserId, RequirePermission, RequirePlatformAdmin, SessionDep, accessible_project_ids
 from app.modules.bim_hub import file_storage as bim_file_storage
 from app.modules.bim_hub.mesh_formats import is_mesh_geometry_ext, mesh_upload_hint
 from app.modules.bim_hub.schemas import (
@@ -4547,7 +4547,7 @@ async def cleanup_stale_processing(
 @router.post("/cleanup-orphans/")
 async def cleanup_orphan_bim_files(
     _user_id: CurrentUserId,
-    _role: None = Depends(RequireRole("admin")),
+    _role: None = Depends(RequirePlatformAdmin()),
     service: BIMHubService = Depends(_get_service),
 ) -> dict[str, Any]:
     """Scan ``data/bim/`` and remove directories with no matching DB row.

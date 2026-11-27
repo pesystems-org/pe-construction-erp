@@ -328,7 +328,46 @@ class UserService:
             )
         )
         await self.session.flush()
+        await self._enforce_session_cap(user, keep_sid=sid)
         return sid
+
+    async def _enforce_session_cap(self, user: User, *, keep_sid: str) -> int:
+        """Revoke the least recently used live sessions past the per-user cap.
+
+        Runs right after a new session row is flushed, in the same
+        transaction, so the count it sees includes that row. The session
+        just opened is never a candidate. Revocation only (``revoked_at``),
+        like every other path: the row stays as the record that the tokens
+        naming it are dead. Returns how many were revoked.
+        """
+        cap = int(getattr(self.settings, "max_sessions_per_user", 0) or 0)
+        if cap <= 0:
+            return 0
+        now = datetime.now(UTC)
+        live = (
+            (
+                await self.session.execute(
+                    select(UserSession.sid)
+                    .where(
+                        UserSession.user_id == user.id,
+                        UserSession.revoked_at.is_(None),
+                        UserSession.expires_at > now,
+                        UserSession.sid != keep_sid,
+                    )
+                    .order_by(UserSession.last_used_at.desc().nulls_last(), UserSession.sid)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        surplus = live[max(cap - 1, 0) :]
+        if not surplus:
+            return 0
+        await self.session.execute(
+            update(UserSession).where(UserSession.sid.in_(surplus)).values(revoked_at=now)
+        )
+        logger.info("session cap: revoked %d oldest session(s) for user %s (cap %d)", len(surplus), user.id, cap)
+        return len(surplus)
 
     async def _extend_session(self, sid: str, user: User) -> str:
         """Push a rotated session's horizon out, and adopt an orphan if need be.

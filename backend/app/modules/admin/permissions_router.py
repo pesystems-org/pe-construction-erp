@@ -48,7 +48,7 @@ from app.core.permissions import (
 from app.dependencies import (
     CurrentUserPayload,
     RequirePermission,
-    RequireRole,
+    RequirePlatformAdmin,
     SessionDep,
 )
 
@@ -194,7 +194,7 @@ async def update_permission_min_role(
     request: Request,
     session: SessionDep,
     payload: CurrentUserPayload,
-    _role_gate: None = Depends(RequireRole("admin")),
+    _role_gate: None = Depends(RequirePlatformAdmin()),
 ) -> PermissionUpdateResponse:
     """Toggle the min_role for ``permission_key``.
 
@@ -279,7 +279,7 @@ async def apply_permission_preset(
     request: Request,
     session: SessionDep,
     payload: CurrentUserPayload,
-    _role_gate: None = Depends(RequireRole("admin")),
+    _role_gate: None = Depends(RequirePlatformAdmin()),
 ) -> PresetApplyResponse:
     """Rewrite every permission to the preset's recommended ``min_role``."""
     if preset_name not in PRESETS:

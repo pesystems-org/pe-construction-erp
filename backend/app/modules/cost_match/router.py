@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.permissions import Role, permission_registry
-from app.dependencies import CurrentUserId, RequirePermission, RequireRole, SessionDep, verify_project_access
+from app.dependencies import CurrentUserId, RequirePermission, RequireRole, SessionDep, verify_project_access, RequirePlatformAdmin
 from app.modules.cost_match.manifest import manifest
 from app.modules.cost_match.models import (
     DECISION_STATES,
@@ -472,7 +472,12 @@ async def module_health() -> dict[str, str]:
     }
 
 
-@router.post("/cost-match/_v2-reindex", include_in_schema=False)
+@router.post(
+    "/cost-match/_v2-reindex",
+    include_in_schema=False,
+    # Re-signs the whole shared corpus: install-wide, minutes of CPU. It had no auth at all.
+    dependencies=[Depends(RequirePlatformAdmin())],
+)
 async def v2_reindex() -> dict[str, int | str]:
     """Re-sign the live corpus into the v2 index - refresh without restart."""
     from app.modules.cost_match import v2_adapter
@@ -753,7 +758,8 @@ async def get_boq_match_job(
     )
 
 
-@router.get("/telemetry")
+# Shows other sessions' running SQL text: platform administrators only (it had no auth).
+@router.get("/telemetry", dependencies=[Depends(RequirePlatformAdmin())])
 async def get_matcher_telemetry(session: SessionDep) -> dict[str, Any]:
     """Live matcher & PostgreSQL telemetry for diagnosing event-loop or DB stalls."""
     import time as _t_tel

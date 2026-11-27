@@ -73,7 +73,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # self-hosting removed, so they came out with it.
         self._csp = csp or (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: "
+            "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: "
             "https://www.googletagmanager.com https://www.google-analytics.com; "
             "script-src-elem 'self' 'unsafe-inline' "
             "https://www.googletagmanager.com https://www.google-analytics.com; "

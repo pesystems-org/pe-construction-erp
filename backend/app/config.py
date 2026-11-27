@@ -458,6 +458,10 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60
     jwt_refresh_expire_days: int = 30
+    # Most live sessions one user may hold. A login past the cap revokes the
+    # least recently used ones, so a script (or a leaked password) cannot pile
+    # up hundreds of valid refresh tokens for one account. 0 = no cap.
+    max_sessions_per_user: int = 20
     # OIDC / Keycloak (all optional - local auth remains the default)
     oidc_enabled: bool = False
     oidc_issuer_url: str = ""

@@ -827,6 +827,29 @@ class RequirePermissionOrApiKey:
         )
 
 
+class RequirePlatformAdmin:
+    """Dependency for INSTALL-WIDE operations: platform administrators only.
+
+    ``role == 'admin'`` is the administrator of one account. Anything that
+    acts on the whole installation - the shared price corpus, module
+    switches, upgrades, the permission matrix, deployment-wide file
+    cleanup, every account's background jobs - needs the separate
+    ``is_platform_admin`` flag, which the auth door re-reads from the
+    database on every request (never trusted from the token).
+    """
+
+    async def __call__(
+        self,
+        payload: Annotated[dict[str, Any], Depends(get_current_user_payload)],
+    ) -> None:
+        if not payload.get("is_platform_admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator required",
+            )
+        logger.info("Platform-admin call: user=%s", payload.get("sub", "unknown"))
+
+
 class RequireRole:
     """Dependency that rejects anyone below a given role.
 

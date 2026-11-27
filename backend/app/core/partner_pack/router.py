@@ -37,7 +37,7 @@ from app.core.partner_pack.full_install import (
     full_install_stream,
 )
 from app.core.partner_pack.state import PackStateWriteError
-from app.dependencies import RequireRole, get_current_user_payload
+from app.dependencies import RequirePlatformAdmin, get_current_user_payload
 
 _IMAGE_MEDIA_TYPES = {
     "svg": "image/svg+xml",
@@ -118,7 +118,7 @@ def apply_preview(slug: str) -> dict[str, Any]:
 @router.post(
     "/apply",
     summary="Apply a pack to this installation (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def apply(body: ApplyRequest, request: Request) -> dict[str, Any]:
     """Apply the pack: enable its modules, co-brand, record defaults."""
@@ -143,7 +143,7 @@ async def apply(body: ApplyRequest, request: Request) -> dict[str, Any]:
 @router.post(
     "/full-install",
     summary="One-click install an entire localized workspace for a pack (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
     response_model=FullInstallResponse,
 )
 async def full_install_pack(body: FullInstallRequest, request: Request) -> FullInstallResponse:
@@ -164,7 +164,7 @@ async def full_install_pack(body: FullInstallRequest, request: Request) -> FullI
 @router.post(
     "/full-install-stream",
     summary="One-click install a pack's workspace with live SSE progress (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def full_install_pack_stream(body: FullInstallRequest, request: Request) -> StreamingResponse:
     """Stream a pack activation step-by-step as Server-Sent Events.
@@ -201,7 +201,7 @@ async def full_install_pack_stream(body: FullInstallRequest, request: Request) -
 @router.post(
     "/unapply",
     summary="Remove the applied pack (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def unapply_pack(request: Request) -> dict[str, Any]:
     """Drop co-branding and restore any modules the apply disabled."""
@@ -211,7 +211,7 @@ async def unapply_pack(request: Request) -> dict[str, Any]:
 @router.post(
     "/rescan",
     summary="Re-scan installed packs without a restart (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 def rescan() -> dict[str, Any]:
     """Bust the discovery cache so on-disk packs are re-read.
@@ -234,7 +234,7 @@ _MAX_PACK_UPLOAD_BYTES = 100 * 1024 * 1024
 @router.post(
     "/install",
     summary="Upload and install a partner-pack .zip into the data dir (admin)",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def install_pack(file: UploadFile = File(...)) -> dict[str, Any]:
     """Install a declarative partner pack from an uploaded ``.zip``.

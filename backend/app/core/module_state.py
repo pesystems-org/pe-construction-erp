@@ -56,16 +56,50 @@ def _resolve_data_dir(data_dir: Path | None = None) -> Path:
     return fallback
 
 
+#: Explicit location of ``module_states.json`` - the test suite sets it so a
+#: run never reads (or writes) the operator's own module switches.
+STATE_DIR_ENV = "OE_MODULE_STATE_DIR"
+
+
+def _state_dir(data_dir: Path | None = None) -> tuple[Path, Path | None]:
+    """Where the state file lives, and the legacy file to read when it is absent.
+
+    The file follows the same data-dir rule as every other settings file
+    (``demo_seed.resolve_data_dir``: ``OE_DATA_DIR`` / ``DATA_DIR`` /
+    ``OE_CLI_DATA_DIR``, then ``~/.openestimate``). It used to ignore that
+    rule and always sit in the home directory, so two instances on one
+    machine - and the test suite - shared one set of switches. An explicit
+    ``data_dir`` argument or ``OE_MODULE_STATE_DIR`` is authoritative and has
+    no fallback. Otherwise the pre-existing home file is still READ while the
+    data dir has none yet, so an install keeps the switches it already had;
+    the first write lands in the data dir.
+    """
+    import os
+
+    if data_dir is not None:
+        return Path(data_dir), None
+    explicit = os.environ.get(STATE_DIR_ENV, "").strip()
+    if explicit:
+        return Path(explicit).expanduser(), None
+    from app.core.demo_seed import DEFAULT_DATA_DIR, resolve_data_dir
+
+    resolved = resolve_data_dir()
+    legacy = DEFAULT_DATA_DIR / STATE_FILENAME
+    return resolved, (legacy if legacy.parent != resolved else None)
+
+
 def load_module_states(data_dir: Path | None = None) -> dict[str, ModuleState]:
     """Load persisted module states from disk.
 
     Returns an empty dict if the file does not exist yet.
     """
-    resolved = _resolve_data_dir(data_dir)
+    resolved, legacy = _state_dir(data_dir)
     path = resolved / STATE_FILENAME
 
     if not path.exists():
-        return {}
+        if legacy is None or not legacy.exists():
+            return {}
+        path = legacy
 
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -92,7 +126,7 @@ def save_module_states(
     data_dir: Path | None = None,
 ) -> None:
     """Persist module states to disk as JSON."""
-    resolved = _resolve_data_dir(data_dir)
+    resolved, _legacy = _state_dir(data_dir)
     resolved.mkdir(parents=True, exist_ok=True)
     path = resolved / STATE_FILENAME
 

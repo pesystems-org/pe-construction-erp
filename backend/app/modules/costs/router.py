@@ -77,7 +77,7 @@ from app.dependencies import (
     CurrentUserPayload,
     OptionalUserPayload,
     RequirePermission,
-    RequireRole,
+    RequirePlatformAdmin,
     SessionDep,
     verify_project_access,
 )
@@ -1118,7 +1118,7 @@ async def region_stats(
     # Wholesale region wipe - admin only. ``costs.delete`` alone would let
     # any editor nuke a whole regional cost database. Keeps parity with
     # ``/actions/clear-database/`` which already requires admin.
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def clear_region_database(
     region: str,
@@ -1247,7 +1247,7 @@ class _RegionGateRequest(BaseModel):
 @router.put(
     "/region-gate/{region}",
     # Same blast radius as clear-region - admin only.
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def set_region_gate(
     region: str,
@@ -1657,7 +1657,7 @@ async def vector_download_status() -> dict:
     }
 
 
-@router.get("/vector/regions/")
+@router.get("/vector/regions/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def vector_region_stats() -> list[dict]:
     """Return per-region vector counts from the vector DB.
 
@@ -2979,7 +2979,7 @@ def _demo_mode_enabled() -> bool:
     return os.environ.get("OE_DEMO_MODE", "").lower() in ("1", "true", "yes")
 
 
-@router.get("/catalogues-v3/")
+@router.get("/catalogues-v3/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def list_v3_catalogues() -> dict:
     """List the 48 CWICR v3 catalogues with install status.
 
@@ -3250,7 +3250,7 @@ async def install_v3_catalogue(
     }
 
 
-@router.get("/vector/search/")
+@router.get("/vector/search/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def semantic_search(
     q: str = Query(..., min_length=2, max_length=500, description="Natural language query"),
     region: str | None = Query(default=None, description="Filter by region"),
@@ -3304,7 +3304,7 @@ async def semantic_search(
 # ── Categories (distinct classification.collection values) ───────────────
 
 
-@router.get("/escalation-index/")
+@router.get("/escalation-index/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def local_escalation_index(
     session: SessionDep,
 ) -> dict[str, Any]:
@@ -3374,7 +3374,7 @@ async def local_escalation_index(
     }
 
 
-@router.get("/work-categories/")
+@router.get("/work-categories/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def list_work_categories_endpoint(
     session: SessionDep,
     region: str | None = Query(default=None, description="Filter by region"),
@@ -3390,7 +3390,7 @@ async def list_work_categories_endpoint(
     return await list_work_categories(session, region=region)
 
 
-@router.get("/popular-items/")
+@router.get("/popular-items/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def list_popular_items_endpoint(
     session: SessionDep,
     domain: str = Query(..., description="Work domain id, e.g. 'masonry'"),
@@ -3411,7 +3411,7 @@ async def list_popular_items_endpoint(
     )
 
 
-@router.get("/categories/", response_model=list[str])
+@router.get("/categories/", dependencies=[Depends(RequirePermission("costs.read"))], response_model=list[str])
 async def list_categories(
     session: SessionDep,
     region: str | None = Query(default=None, description="Filter by region"),
@@ -3457,7 +3457,7 @@ async def list_categories(
 # ── Category tree (4-level classification hierarchy) ─────────────────────
 
 
-@router.get("/category-tree/", response_model=list[CategoryTreeNode])
+@router.get("/category-tree/", dependencies=[Depends(RequirePermission("costs.read"))], response_model=list[CategoryTreeNode])
 async def get_category_tree(
     service: CostItemService = Depends(_get_service),
     region: str | None = Query(
@@ -3510,7 +3510,7 @@ async def get_category_tree(
 # ── Available CWICR databases ─────────────────────────────────────────────
 
 
-@router.get("/available-databases/")
+@router.get("/available-databases/", dependencies=[Depends(RequirePermission("costs.read"))])
 async def list_available_databases() -> list[dict]:
     """List all available CWICR regional databases with their IDs.
 
@@ -7260,7 +7260,7 @@ async def _bulk_insert_costs(session: AsyncSession, items: list[dict]) -> int:
 
 @router.delete(
     "/actions/clear-database/",
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def clear_cost_database(
     session: SessionDep,

@@ -106,6 +106,7 @@ from app.core.idempotency import (
 from app.core.upload_guards import reject_if_xlsx_bomb
 from app.core.validation.messages import translate
 from app.dependencies import (
+    RequirePlatformAdmin,
     CurrentUserId,
     CurrentUserPayload,
     RequirePermission,
@@ -12570,6 +12571,8 @@ async def cancel_auto_norm_job(
 @router.post(
     "/hot-reload/",
     summary="Zero-restart dynamic runtime reload of all norm, precedent, corpus, and dictionary caches",
+    # Install-wide and expensive: it was reachable without logging in (audit 2026-11-27).
+    dependencies=[Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def hot_reload_runtime_caches(
@@ -12586,6 +12589,7 @@ async def hot_reload_runtime_caches(
 @router.get(
     "/eop-tender/{tender_id}/",
     summary="Pull and parse all tender docs & rules (.doc, .docx, .xlsx, .pdf, gabrules.xlsx) for a CAIS EOP Tender ID",
+    dependencies=[Depends(RequirePermission("boq.read"))],
     response_model=None,
 )
 async def get_eop_tender_intelligence(
@@ -13016,6 +13020,7 @@ async def adjust_norm_book_labor_and_machinery(
 async def submit_to_admin_inbox(
     data: dict[str, Any],
     session: SessionDep,
+    _caller: CurrentUserId,  # signed-in users only: it wrote rows for anyone on the network
 ) -> dict[str, Any]:
     """Store custom-module requests and feedback forms directly in the Server/Admin Inbox (xel@tenderops.io)."""
     import uuid as _uuid

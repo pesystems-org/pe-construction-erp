@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 
 from app.core.job_run import JobRun
-from app.dependencies import CurrentUserId, RequireRole
+from app.dependencies import CurrentUserId, RequirePlatformAdmin
 from app.modules.jobs.schemas import JobRunListResponse, JobRunRead
 
 if TYPE_CHECKING:
@@ -52,7 +52,7 @@ _MAX_LIMIT = 200
 # RequireRole("admin") dependency so a non-admin cannot reach arbitrary jobs.
 # Job submission stays untouched: creation happens through
 # app.core.job_runner.submit_job in the owning modules, not via this router.
-_require_admin = Depends(RequireRole("admin"))
+_require_admin = Depends(RequirePlatformAdmin())
 
 
 def _get_session_factory() -> async_sessionmaker[AsyncSession]:
