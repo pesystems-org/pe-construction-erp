@@ -74,3 +74,74 @@ def test_the_levels_same_text_then_same_roots_then_near_then_new(cs, monkeypatch
     assert cs.match_one(q("демонтаж", "м2", {"f", "g", "h", "i"}, action="DEMOLISH", heads={"f"}))[0] == 5
     assert cs.match_one(q("друга глава", "м2", {"f", "g", "h", "i"}, heads={"i"}))[0] == 5           # no shared head root
     assert cs.match_one(q("ново", "м2", {"x", "y"}))[0] == 5
+
+
+def _cluster(tenders, median, unit="м2", roots=("a", "b"), verdict="consensus"):
+    votes = {str(100000 + i): v for i, v in enumerate(tenders)}
+    return {"text": "Доставка и полагане на нещо ново", "raw_unit": unit, "votes": votes, "n_texts": 1, "bids": len(tenders) + 1,
+            "tenders": len(tenders), "verdict": verdict, "median": median, "low": min(tenders), "high": max(tenders),
+            "q": ("доставка и полагане на нещо ново", unit, frozenset(roots), frozenset(), "BUILD", frozenset())}
+
+
+def test_only_new_work_confirmed_by_two_tenders_and_not_under_one_euro_is_written(cs, tmp_path):
+    clusters = [
+        _cluster([10.0, 12.0, 11.0], 11.0),                      # goes
+        _cluster([10.0], 10.0, roots=("c",)),                    # one tender: waits
+        _cluster([0.4, 0.6], 0.6, roots=("d",)),                 # under 1 euro: stays out
+        _cluster([10.0, 12.0], 12.0, unit="", roots=("e",)),     # no unit written: stays out
+    ]
+    out = cs.write_seed(clusters, tmp_path / "seed.json", "2026-11-28")
+    assert out["rows"] == 1 and out["distinct_codes"] == 1
+    assert out["held_outside"] == {"one tender only - waits for a second": 1, "median under 1 euro": 1, "no unit written": 1}
+    import json
+
+    row = json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))[0]
+    assert row["money"] == {"amount": 11.0, "currency": "EUR", "vatIncluded": False, "asOf": "2026-11-28"}
+    assert row["origin"]["ref"] == "eop:100002"                  # the tender whose median IS the price
+    votes = row["source_record"]["median_of"]["votes"]
+    assert votes == {"100000": 10.0, "100001": 12.0, "100002": 11.0}
+    assert cs.observed_median(votes.values()) == row["money"]["amount"]      # the median can be counted again from the row
+
+
+def test_the_same_work_keeps_its_code_so_a_later_run_updates_the_row(cs):
+    a = _cluster([10.0, 12.0], 12.0)
+    b = _cluster([10.0, 12.0, 14.0, 9.0], 12.0)                  # more tenders later, the same work
+    other = _cluster([10.0, 12.0], 12.0, roots=("a", "z"))
+    assert cs.seed_code(a["q"]) == cs.seed_code(b["q"]) != cs.seed_code(other["q"])
+    assert cs.seed_code(a["q"]).startswith("MED-") and len(cs.seed_code(a["q"])) == 16
+
+
+def test_two_tenders_that_disagree_are_not_a_confirmation(cs, tmp_path):
+    assert cs.tenders_agree({"a": 10.0, "b": 12.0}, 12.0) is True          # 10 is within 30% of 12
+    assert cs.tenders_agree({"a": 19.0, "b": 61.0}, 61.0) is False         # two tenders, two prices
+    assert cs.tenders_agree({"a": 10.0, "b": 11.0, "c": 12.0, "d": 60.0}, 12.0) is True   # 3 of 4 agree
+    clusters = [_cluster([19.0, 61.0], 61.0, roots=("p",), verdict="thin"), _cluster([10.0, 12.0], 12.0, roots=("q",), verdict="thin")]
+    out = cs.write_seed(clusters, tmp_path / "seed.json", "2026-11-28")
+    assert out["rows"] == 1 and out["held_outside"] == {"2+ tenders that disagree (no confirmation)": 1}
+
+
+def test_a_fragment_is_not_a_work(cs, tmp_path):
+    frag = _cluster([10.0, 11.0], 11.0, roots=("r",))
+    frag["text"] = "Също – ф40 мм"
+    out = cs.write_seed([frag], tmp_path / "seed.json", "2026-11-28")
+    assert out["rows"] == 0 and out["held_outside"] == {"text is a fragment (fewer than two words)": 1}
+
+
+def test_the_unit_goes_in_as_a_measure_and_sums_and_price_labels_stay_out(cs, tmp_path):
+    import json
+
+    per_lev = _cluster([10.0, 11.0], 11.0, unit="лв/м2", roots=("s",))
+    lump = _cluster([400000.0, 430000.0], 430000.0, unit="глб. сума", roots=("t",))
+    label = _cluster([10.0, 11.0], 11.0, roots=("u",))
+    label["text"] = "Цена за изпълнение на строително-монтажни работи"
+    out = cs.write_seed([per_lev, lump, label], tmp_path / "seed.json", "2026-11-28")
+    assert out["rows"] == 1
+    assert out["held_outside"] == {"the unit is a lump sum": 1, "the text names a price, not a work": 1}
+    assert json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))[0]["unit"] == "м2"
+    assert cs.written_unit("лв./бр.") == "бр." and cs.written_unit("м3") == "м3"
+
+
+def test_a_currency_is_not_a_unit_of_measure(cs, tmp_path):
+    out = cs.write_seed([_cluster([10.0, 11.0], 11.0, unit="лв.", roots=("v",)), _cluster([10.0, 11.0], 11.0, unit="час/лв", roots=("w",))],
+                        tmp_path / "seed.json", "2026-11-28")
+    assert out["rows"] == 0 and out["held_outside"] == {"the unit is a lump sum": 2}

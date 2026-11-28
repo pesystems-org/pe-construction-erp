@@ -36,6 +36,13 @@ def account_name_for(email: str) -> str:
     return local or "account"
 
 
+def _user_model():
+    """The User model, imported when the mappers are configured (see AccountMembership.user)."""
+    from app.modules.users.models import User
+
+    return User
+
+
 class Account(Base):
     """The unit of isolation: a firm, a customer, a workspace."""
 
@@ -85,9 +92,16 @@ class AccountMembership(Base):
     account: Mapped[Account] = relationship(Account, back_populates="memberships", lazy="raise_on_sql")
     # Relationship to User so a membership can be built before the user row has
     # an id: the before_flush guarantee in ``accounts.service`` creates both in
-    # the same flush and lets the ORM resolve the FK. Fully qualified for the
-    # same registry-ambiguity reason as above.
-    user = relationship("app.modules.users.models.User", lazy="raise_on_sql")
+    # the same flush and lets the ORM resolve the FK.
+    # The target is resolved by a function, not by a name in the registry. A
+    # name ("app.modules.users.models.User") only resolves when something has
+    # already imported that module - true inside the running app, false in
+    # every standalone script: from 2026-11-26 to 2026-11-28 the corpus feed
+    # lane and the regression battery died at the first query with "failed to
+    # locate a name" because they import the cost models but not the user
+    # model. The function imports it at mapper-configuration time, whoever
+    # is running.
+    user = relationship(lambda: _user_model(), lazy="raise_on_sql")
 
     def __repr__(self) -> str:
         return f"<AccountMembership user={self.user_id} account={self.account_id} {self.role_in_account}>"
