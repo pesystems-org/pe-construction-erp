@@ -2,6 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <!-- Fixed-name guard, FIRST thing in the head, before the program is even requested: if the program's own files are gone
+         (a deploy renamed them while this page sat in the offline cache), it drops the
+         caches and reloads once instead of leaving a blank page. See public/boot-guard.js. -->
+    <script src="/boot-guard.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>TenderOps ERP</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
