@@ -1701,6 +1701,91 @@ async def admin_create_user(
     return UserResponse.model_validate(user)
 
 
+# ── Access requests: a first sign-on through the provider waits here ─────────
+# Declared before ``/{user_id}`` so the literal path is not read as an id.
+
+
+class AccessRequestResponse(BaseModel):
+    """One account waiting for (or refused) access."""
+
+    id: uuid.UUID
+    email: str
+    full_name: str
+    role: str
+    status: str
+    provider: str
+    requested_at: str
+    role_hint: str = ""
+
+
+class AccessRequestDecision(BaseModel):
+    """Approve with a role (the role the account gets), or reject."""
+
+    role: Literal["admin", "manager", "editor", "viewer"] | None = None
+
+
+def _access_request_row(user: Any, service: UserService) -> AccessRequestResponse:
+    req = service.access_request_of(user) or {}
+    return AccessRequestResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name or "",
+        role=user.role,
+        status=str(req.get("status") or ""),
+        provider=_oidc_provider_name(str(req.get("issuer") or "")),
+        requested_at=str(req.get("requested_at") or ""),
+        role_hint=str(req.get("role_hint") or ""),
+    )
+
+
+@router.get(
+    "/access-requests/",
+    response_model=list[AccessRequestResponse],
+    dependencies=[Depends(RequirePermission("users.update"))],
+)
+async def list_access_requests(
+    service: UserService = Depends(_get_service),
+    state: Literal["pending", "rejected"] = "pending",
+) -> list[AccessRequestResponse]:
+    """Accounts that signed on through the provider and wait for a decision (admin only)."""
+    return [_access_request_row(u, service) for u in await service.list_access_requests(state)]
+
+
+@router.post(
+    "/access-requests/{user_id}/approve/",
+    response_model=AccessRequestResponse,
+    dependencies=[Depends(RequirePermission("users.update"))],
+)
+async def approve_access_request(
+    user_id: uuid.UUID,
+    data: AccessRequestDecision,
+    actor_id: CurrentUserId,
+    service: UserService = Depends(_get_service),
+) -> AccessRequestResponse:
+    """Let the account in, with the role the administrator picked."""
+    user = await service.decide_access_request(
+        user_id, approve=True, role=data.role, decided_by=uuid.UUID(str(actor_id))
+    )
+    return _access_request_row(user, service)
+
+
+@router.post(
+    "/access-requests/{user_id}/reject/",
+    response_model=AccessRequestResponse,
+    dependencies=[Depends(RequirePermission("users.update"))],
+)
+async def reject_access_request(
+    user_id: uuid.UUID,
+    actor_id: CurrentUserId,
+    service: UserService = Depends(_get_service),
+) -> AccessRequestResponse:
+    """Refuse the request; the account stays dormant and cannot ask again by itself."""
+    user = await service.decide_access_request(
+        user_id, approve=False, role=None, decided_by=uuid.UUID(str(actor_id))
+    )
+    return _access_request_row(user, service)
+
+
 @router.get(
     "/",
     response_model=list[UserResponse],

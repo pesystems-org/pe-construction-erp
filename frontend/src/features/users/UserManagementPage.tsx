@@ -52,12 +52,14 @@ import {
   inviteUser,
   getUserModuleAccess,
   setUserModuleAccess,
+  fetchAccessRequests,
   type User,
   type UserRole,
   type ModuleAccessLevel,
   type ModuleAccess,
 } from './api';
 import { getIntlLocale } from '@/shared/lib/formatters';
+import { AccessRequestsPanel, ACCESS_REQUESTS_KEY } from './AccessRequestsPanel';
 
 const inputCls =
   'h-10 w-full rounded-lg border border-border bg-surface-primary px-3 text-sm focus:outline-none focus:ring-2 focus:ring-oe-blue/30 focus:border-oe-blue';
@@ -772,6 +774,15 @@ export function UserManagementPage() {
   // self-deactivation (prevents an admin from accidentally locking themselves
   // out). The id comes from the authoritative /me endpoint; if it can't be
   // resolved the guards simply never match and nothing crashes.
+  // People who signed in through Google (or another provider) and wait for a decision.
+  const [view, setView] = useState<'users' | 'requests'>('users');
+  const { data: waiting = [] } = useQuery({
+    queryKey: [...ACCESS_REQUESTS_KEY, 'pending'],
+    queryFn: () => fetchAccessRequests('pending'),
+    enabled: isAdmin,
+    refetchInterval: 60_000,
+  });
+
   const { data: currentUser } = useQuery({
     // Distinct namespace so invalidating ['users'] after an edit doesn't churn
     // this self-identity lookup.
@@ -972,6 +983,39 @@ export function UserManagementPage() {
         })}
       </DismissibleInfo>
 
+      {isAdmin && (
+        <div className="flex items-center gap-1 border-b border-border" role="tablist">
+          {(['users', 'requests'] as const).map((v) => (
+            <button
+              key={v}
+              role="tab"
+              aria-selected={view === v}
+              data-testid={`users-tab-${v}`}
+              onClick={() => setView(v)}
+              className={clsx(
+                'flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors',
+                view === v
+                  ? 'border-oe-blue text-oe-blue'
+                  : 'border-transparent text-content-secondary hover:text-content-primary',
+              )}
+            >
+              {v === 'users'
+                ? t('users.tab_users', { defaultValue: 'Users' })
+                : t('users.tab_requests', { defaultValue: 'Requests' })}
+              {v === 'requests' && waiting.length > 0 && (
+                <span className="min-w-5 rounded-full bg-semantic-error px-1.5 py-0.5 text-2xs font-semibold leading-none text-white">
+                  {waiting.length}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {isAdmin && view === 'requests' && <AccessRequestsPanel />}
+
+      {view === 'users' && (
+        <>
       {/* Stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[
@@ -1209,6 +1253,9 @@ export function UserManagementPage() {
           );
         })}
       </div>
+
+        </>
+      )}
 
       {/* Invite Modal */}
       {showInvite && (

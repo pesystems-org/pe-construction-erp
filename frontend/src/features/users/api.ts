@@ -92,3 +92,28 @@ export async function setUserModuleAccess(
 ): Promise<UserModuleAccessPayload> {
   return apiPatch<UserModuleAccessPayload>(`/v1/users/${userId}/module-access/`, data);
 }
+
+/* ── Access requests (first sign-in through Google / another provider) ───── */
+
+export interface AccessRequest {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  status: 'pending' | 'approved' | 'rejected';
+  provider: string;
+  requested_at: string;
+  role_hint: string;
+}
+
+export async function fetchAccessRequests(state: 'pending' | 'rejected' = 'pending'): Promise<AccessRequest[]> {
+  return apiGet<AccessRequest[]>(`/v1/users/access-requests/?state=${state}`);
+}
+
+export async function approveAccessRequest(id: string, role: UserRole): Promise<AccessRequest> {
+  return apiPost<AccessRequest>(`/v1/users/access-requests/${id}/approve/`, { role });
+}
+
+export async function rejectAccessRequest(id: string): Promise<AccessRequest> {
+  return apiPost<AccessRequest>(`/v1/users/access-requests/${id}/reject/`, {});
+}

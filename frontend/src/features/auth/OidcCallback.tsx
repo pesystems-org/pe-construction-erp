@@ -7,10 +7,12 @@
  */
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 import { COOKIE_AUTH_HEADERS, useAuthStore } from '@/stores/useAuthStore';
 
 export function OidcCallback() {
+  const { t } = useTranslation();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const setTokens = useAuthStore((s) => s.setTokens);
@@ -53,6 +55,37 @@ export function OidcCallback() {
         setError(err instanceof Error ? err.message : 'SSO login failed');
       });
   }, [searchParams, navigate, setTokens]);
+
+  if (error && /^ACCESS_REQUEST_(PENDING|REJECTED)/.test(error)) {
+    const pending = error.startsWith('ACCESS_REQUEST_PENDING');
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-surface-primary">
+        <div
+          data-testid="access-request-notice"
+          className="rounded-xl border border-border bg-surface-secondary px-8 py-6 text-sm text-content-primary max-w-md text-center"
+        >
+          <p className="text-base font-semibold mb-2">
+            {pending
+              ? t('auth.request_received', { defaultValue: 'Your request was received' })
+              : t('auth.request_declined', { defaultValue: 'Your request was declined' })}
+          </p>
+          <p className="text-content-secondary">
+            {pending
+              ? t('auth.request_received_body', {
+                  defaultValue:
+                    'An administrator has to approve your access. Sign in again with the same account once you are approved.',
+                })
+              : t('auth.request_declined_body', {
+                  defaultValue: 'An administrator declined this account. Contact them if you think this is a mistake.',
+                })}
+          </p>
+          <a href="/login" className="mt-4 inline-block text-oe-blue hover:underline text-xs">
+            {t('auth.back_to_login', { defaultValue: 'Back to login' })}
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   if (error) {
     return (

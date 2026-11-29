@@ -469,6 +469,12 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_scopes: str = "openid email profile"
     oidc_auto_create_users: bool = True
+    # A first sign-on through the provider is a REQUEST, not access: the account
+    # is created dormant with the lowest role and waits in the administrator's
+    # "Requests" tab until it is approved (operator ruling 2026-11-29 - before
+    # that anyone with a Google account became an active editor on sight).
+    # Accounts that already exist (matched by e-mail) are not affected.
+    oidc_require_approval: bool = True
     # Group-to-role mapping: JSON object mapping OIDC group names to local roles.
     # Example: {"admins": "admin", "estimators": "editor", "viewers": "viewer"}
     # Groups are read from the userinfo "groups" claim (Keycloak sends this when

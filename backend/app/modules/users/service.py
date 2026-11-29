@@ -64,6 +64,15 @@ from app.modules.users.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# A first sign-on through the identity provider is a request an administrator
+# decides (config ``oidc_require_approval``). The request lives in the user's
+# metadata under this key: status pending / approved / rejected, who and when.
+ACCESS_REQUEST_KEY = "access_request"
+ACCESS_REQUEST_MESSAGES = {
+    "pending": "ACCESS_REQUEST_PENDING: your request was received and is waiting for an administrator's approval.",
+    "rejected": "ACCESS_REQUEST_REJECTED: your request for access was declined. Contact an administrator.",
+}
+
 
 # ── Password utilities ─────────────────────────────────────────────────────
 
@@ -1014,17 +1023,43 @@ class UserService:
                 # Create new user from OIDC claims
                 import secrets
 
+                waits = bool(getattr(self.settings, "oidc_require_approval", True))
+                now = datetime.now(UTC).isoformat()
                 user = User(
                     email=email.lower().strip(),
                     hashed_password=hash_password(secrets.token_urlsafe(32)),
                     full_name=full_name,
-                    role=role_from_groups or "editor",
-                    is_active=True,
+                    # A request carries the lowest role until an administrator
+                    # picks one; without the approval step the old behaviour holds.
+                    role=(getattr(self.settings, "default_registration_role", "viewer") or "viewer")
+                    if waits
+                    else (role_from_groups or "editor"),
+                    is_active=not waits,
                     oidc_sub=oidc_sub,
                     oidc_issuer=oidc_issuer,
+                    metadata_={
+                        "registration": {"created_by": "oidc", "issuer": oidc_issuer},
+                        **(
+                            {
+                                ACCESS_REQUEST_KEY: {
+                                    "status": "pending",
+                                    "issuer": oidc_issuer,
+                                    "requested_at": now,
+                                    "role_hint": role_from_groups or "",
+                                }
+                            }
+                            if waits
+                            else {}
+                        ),
+                    },
                 )
                 self.session.add(user)
                 await self.session.flush()
+                if waits:
+                    # The refusal below rolls the request's session back - the
+                    # request itself has to be on the books before that.
+                    await self.session.commit()
+                    logger.info("Access request recorded: %s (issuer=%s)", user.email, oidc_issuer)
             else:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -1037,12 +1072,75 @@ class UserService:
                 await self.session.flush()
 
         if not user.is_active:
+            state = ((user.metadata_ or {}).get(ACCESS_REQUEST_KEY) or {}).get("status")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is deactivated.",
+                detail=ACCESS_REQUEST_MESSAGES.get(state, "Account is deactivated."),
             )
 
         return await self._issue_token_pair(user)
+
+    # ── Access requests (first sign-on through the provider) ────────────
+
+    @staticmethod
+    def access_request_of(user: User) -> dict | None:
+        """The user's access request, or ``None`` when the account never was one."""
+        req = (user.metadata_ or {}).get(ACCESS_REQUEST_KEY)
+        return req if isinstance(req, dict) and req.get("status") else None
+
+    async def list_access_requests(self, state: str = "pending") -> list[User]:
+        """Accounts waiting for (or refused) access, oldest request first.
+
+        Narrowed like the user directory: an account's administrator sees only
+        the members of that account, and a request belongs to no account yet -
+        so in practice this is the platform administrator's list.
+        """
+        users, _ = await self.user_repo.list_all(
+            offset=0, limit=500, is_active=False, account_id=self._caller_account()
+        )
+        found = [u for u in users if (self.access_request_of(u) or {}).get("status") == state]
+        found.sort(key=lambda u: (self.access_request_of(u) or {}).get("requested_at") or "")
+        return found
+
+    async def decide_access_request(
+        self, user_id: uuid.UUID, *, approve: bool, role: str | None, decided_by: uuid.UUID | None
+    ) -> User:
+        """Approve (activate with a role) or refuse a pending / refused request."""
+        user = await self.get_user(user_id)
+        req = self.access_request_of(user)
+        if req is None or req.get("status") not in ("pending", "rejected"):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This account has no open access request.")
+        before = req.get("status")
+        decided = {
+            **req,
+            "status": "approved" if approve else "rejected",
+            "decided_at": datetime.now(UTC).isoformat(),
+            "decided_by": str(decided_by) if decided_by else "",
+        }
+        fields: dict[str, object] = {"metadata_": {**(user.metadata_ or {}), ACCESS_REQUEST_KEY: decided}}
+        if approve:
+            fields["is_active"] = True
+            fields["role"] = role or user.role
+        await self.user_repo.update_fields(user_id, **fields)
+        user = await self.get_user(user_id)
+        try:
+            from app.core.audit_log import log_activity as _log_activity
+
+            await _log_activity(
+                self.session,
+                actor_id=None,
+                entity_type="user",
+                entity_id=str(user_id),
+                action="access_request_approved" if approve else "access_request_rejected",
+                from_status=before,
+                to_status=decided["status"],
+                module="users",
+                before_state={"status": before},
+                after_state={"status": decided["status"], "email": user.email, "role": user.role},
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("audit log skipped for access request decision (non-fatal)")
+        return user
 
     async def refresh_tokens(self, refresh_token: str) -> TokenResponse:
         """Issue new token pair from a valid refresh token.
