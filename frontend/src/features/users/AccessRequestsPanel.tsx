@@ -47,7 +47,7 @@ export function AccessRequestsPanel() {
     addToast({ type: 'error', title: t('common.error', { defaultValue: 'Error' }), message: e.message });
 
   const approveMut = useMutation({
-    mutationFn: (r: AccessRequest) => approveAccessRequest(r.id, roles[r.id] ?? 'viewer'),
+    mutationFn: (r: AccessRequest) => approveAccessRequest(r.id, roles[r.id] as UserRole),
     onSuccess: () => done(t('users.requests.approved', { defaultValue: 'Access approved' })),
     onError: failed,
   });
@@ -127,9 +127,14 @@ export function AccessRequestsPanel() {
                       <select
                         aria-label={t('users.requests.role', { defaultValue: 'Role to give' })}
                         className="h-8 rounded-md border border-border bg-surface-primary px-2 text-xs"
-                        value={roles[r.id] ?? 'viewer'}
+                        value={roles[r.id] ?? ''}
                         onChange={(e) => setRoles((m) => ({ ...m, [r.id]: e.target.value as UserRole }))}
                       >
+                        {/* No role is pre-chosen: a silent "viewer" let a person in who then could not
+                            run anything ("Missing permission"). The administrator picks, then approves. */}
+                        <option value="" disabled>
+                          {t('users.requests.pick_role', { defaultValue: 'Choose a role...' })}
+                        </option>
                         {ROLES.map((role) => (
                           <option key={role} value={role}>
                             {t(`users.roles.${role}`, { defaultValue: role })}
@@ -143,7 +148,7 @@ export function AccessRequestsPanel() {
                           variant="primary"
                           size="sm"
                           icon={<Check size={14} />}
-                          disabled={busy}
+                          disabled={busy || !roles[r.id]}
                           onClick={() => approveMut.mutate(r)}
                         >
                           {t('users.requests.approve', { defaultValue: 'Approve' })}

@@ -49,6 +49,7 @@ import {
   LayoutGrid,
   Users,
   ScrollText,
+  Bug,
   Building2,
 } from 'lucide-react';
 import { Card, CardHeader, CardContent, CardFooter, Button, Badge, InfoHint, Skeleton, Breadcrumb, DismissibleInfo, IntroRichText, ConfirmDialog, ModuleGuideButton, CountryFlag } from '@/shared/ui';
@@ -59,6 +60,7 @@ import { DashboardLayoutManager } from '@/features/dashboard/DashboardLayoutMana
 import { UpdateInlineNotice } from '@/shared/ui/UpdateChecker';
 import { apiGet, apiPatch, apiPost, apiPut, apiDelete } from '@/shared/lib/api';
 import { SUPPORTED_LANGUAGES } from '@/app/i18n';
+import { ProblemsPanel } from './ProblemsPanel';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { useToastStore } from '@/stores/useToastStore';
@@ -1382,7 +1384,7 @@ function DemoLoginAdminRow() {
 
 // ── Tab definitions ──────────────────────────────────────────────────────────
 
-type SettingsTab = 'general' | 'dashboard' | 'team' | 'company' | 'account' | 'regional' | 'einvoice' | 'converters' | 'ai' | 'security' | 'integrations' | 'modules' | 'governance' | 'audit' | 'advanced';
+type SettingsTab = 'general' | 'dashboard' | 'team' | 'company' | 'account' | 'regional' | 'einvoice' | 'converters' | 'ai' | 'security' | 'integrations' | 'modules' | 'governance' | 'audit' | 'problems' | 'advanced';
 
 interface TabDef {
   id: SettingsTab;
@@ -1425,6 +1427,9 @@ const TABS: readonly TabDef[] = [
   // tab itself in the component so it never shows for viewers/editors.
   { id: 'governance',   labelKey: 'settings.tab_governance',   defaultLabel: 'Governance',   icon: Scale,    descKey: 'settings.tab_governance_desc',   descDefault: 'Permissions, approval routes, and validation rules' },
   { id: 'audit',        labelKey: 'settings.tab_audit',        defaultLabel: 'Audit log',    icon: ScrollText, descKey: 'settings.tab_audit_desc',      descDefault: 'Read-only timeline of every recorded change' },
+  // Problems - every error the app captured, across all accounts. Administrator only;
+  // people using the app are shown no error journal and no report form (2026-11-29).
+  { id: 'problems',     labelKey: 'settings.tab_problems',     defaultLabel: 'Problems',     icon: Bug,      descKey: 'settings.tab_problems_desc',  descDefault: 'Errors captured on any screen of any account' },
   { id: 'advanced',     labelKey: 'settings.tab_advanced',     defaultLabel: 'Advanced',     icon: Wrench,   descKey: 'settings.tab_advanced_desc',     descDefault: 'Backup, databases, setup wizard' },
 ];
 
@@ -1553,13 +1558,18 @@ export function SettingsPage() {
   // offers would 403 for anyone else, and a form that cannot be submitted is
   // the dead end this screen was built to remove.
   const canEditEInvoice = userRole === 'admin' || userRole === 'manager';
+  // Captured problems of ALL accounts are the platform administrator's. The server decides
+  // (403 for anyone else); the tab is shown to administrators and the panel says so if refused.
+  const canViewProblems = userRole === 'admin';
   const visibleTabs = useMemo(
     () =>
       TABS.filter(
         (tab) =>
-          (tab.id !== 'audit' || canViewAudit) && (tab.id !== 'einvoice' || canEditEInvoice),
+          (tab.id !== 'audit' || canViewAudit) &&
+          (tab.id !== 'einvoice' || canEditEInvoice) &&
+          (tab.id !== 'problems' || canViewProblems),
       ),
-    [canViewAudit, canEditEInvoice],
+    [canViewAudit, canEditEInvoice, canViewProblems],
   );
 
   const rawTab = searchParams.get('tab') ?? '';
@@ -2188,6 +2198,13 @@ export function SettingsPage() {
               >
                 <AuditLogPanel />
               </Suspense>
+            </div>
+          )}
+
+          {/* ── PROBLEMS ─────────────────────────────────────────── */}
+          {activeTab === 'problems' && canViewProblems && (
+            <div className="lg:col-span-2">
+              <ProblemsPanel />
             </div>
           )}
 

@@ -1719,9 +1719,10 @@ class AccessRequestResponse(BaseModel):
 
 
 class AccessRequestDecision(BaseModel):
-    """Approve with a role (the role the account gets), or reject."""
+    """Approve: the role the account gets. Required - an approval with no role left the
+    account on the lowest one, in but unable to run anything (2026-11-29)."""
 
-    role: Literal["admin", "manager", "editor", "viewer"] | None = None
+    role: Literal["admin", "manager", "editor", "viewer"]
 
 
 def _access_request_row(user: Any, service: UserService) -> AccessRequestResponse:

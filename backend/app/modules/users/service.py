@@ -1416,6 +1416,24 @@ class UserService:
                 old_role = prior.role
             new_role = str(fields["role"])
 
+        # Activating an account from the ordinary user list IS a decision on its access
+        # request. Left alone, the account was let in while its request still read
+        # "pending" (measured 2026-11-29 on the first real Google sign-in: active, role
+        # viewer, request pending, nobody recorded as having decided).
+        if fields.get("is_active") is True and "metadata_" not in fields:
+            waiting = await self.user_repo.get_by_id(user_id)
+            req = self.access_request_of(waiting) if waiting is not None else None
+            if req is not None and req.get("status") in ("pending", "rejected"):
+                fields["metadata_"] = {
+                    **(waiting.metadata_ or {}),
+                    ACCESS_REQUEST_KEY: {
+                        **req,
+                        "status": "approved",
+                        "decided_at": datetime.now(UTC).isoformat(),
+                        "decided_via": "user list",
+                    },
+                }
+
         await self.user_repo.update_fields(user_id, **fields)
         user = await self.user_repo.get_by_id(user_id)
         if user is None:

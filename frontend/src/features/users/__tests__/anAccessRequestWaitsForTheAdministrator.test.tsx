@@ -80,11 +80,12 @@ describe('access requests', () => {
     await waitFor(() => expect(api.approveAccessRequest).toHaveBeenCalledWith('u-1', 'editor'));
   });
 
-  it('gives the lowest role when none is picked, and can reject', async () => {
+  it('does not approve until a role is chosen, and can reject', async () => {
     show();
     await screen.findByText('New Person');
     fireEvent.click(screen.getByText('Approve'));
-    await waitFor(() => expect(api.approveAccessRequest).toHaveBeenCalledWith('u-1', 'viewer'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.approveAccessRequest).not.toHaveBeenCalled();     // no silent "viewer"
     fireEvent.click(screen.getByText('Reject'));
     await waitFor(() => expect(api.rejectAccessRequest).toHaveBeenCalledWith('u-1'));
   });

@@ -14,7 +14,6 @@ import { useThemeStore } from '@/stores/useThemeStore';
 import { ActivePackChip, CountryFlag, ModuleInfoButton, PartnerLogoBadge } from '@/shared/ui';
 import { usePartnerPack } from '@/shared/hooks/usePartnerPack';
 import { NotificationBell } from '@/shared/ui/NotificationBell';
-import { IssueJournal } from '@/shared/ui/IssueJournal';
 import { LearnTopBarButton } from './LearnTopBarButton';
 import { HeaderNewsButton } from '@/shared/ui/HeaderNewsButton';
 import { ModuleBuilderButton } from '@/features/module-builder';
@@ -535,7 +534,9 @@ export function Header({ title, onMenuClick }: HeaderProps) {
             at every width. */}
         <LearnTopBarButton />
         <NotificationBell />
-        <IssueJournal />
+        {/* No error journal and no "report a bug" menu here (operator ruling 2026-11-29):
+            what goes wrong is recorded silently and read by the platform administrator in
+            Settings -> Problems. */}
         <HeaderNewsButton />
         {/* Building a module is something you do from wherever you noticed the
             platform was missing one, so it lives here rather than in the
@@ -547,8 +548,8 @@ export function Header({ title, onMenuClick }: HeaderProps) {
         <div className="hidden 2xl:block"><ModuleBuilderButton /></div>
         {/* TenderOps skin: SupportUs and Subscribe marketing CTAs removed —
             the header stays for work controls only. */}
-        <BugReportMenu />
-        <HelpMenu />
+        {/* The ? help menu is hidden for now (operator ruling 2026-11-29): its entries opened
+            outside pages, a mail program and the upstream project's repository. */}
 
         {/* Hairline divider between Zone 3 and Zone 4. */}
         <div className="hidden sm:block h-4 w-px bg-border-light/70" aria-hidden />
@@ -1015,7 +1016,7 @@ export function BugReportMenu() {
  *  was previously six separate header buttons (GitHub, Docs, Report
  *  Issue, More, Feedback, Email Issues). One discoverable menu reads
  *  cleaner than six visually competing buttons. */
-function HelpMenu() {
+export function HelpMenu() {
   const { t } = useTranslation();
   const addToast = useToastStore((s) => s.addToast);
   const navigate = useNavigate();

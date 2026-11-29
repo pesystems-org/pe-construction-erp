@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
@@ -169,6 +170,24 @@ async def submit_client_error(
 # ── дневник inbox (authenticated reads) ─────────────────────────────────────
 
 
+def platform_admin_only(user_id: CurrentUserId) -> str:
+    """The captured problems of EVERY account are read by the platform administrator only.
+
+    Until 2026-11-29 any signed-in user could list, mark and delete them all - other
+    accounts' pages, messages and addresses included - and a journal of them sat in
+    every user's header. A person using the app is not shown the errors at all; they go
+    to the administrator's "Problems" tab (operator ruling 2026-11-29).
+    """
+    from app.modules.accounts.scope import is_platform_admin_request
+
+    if not is_platform_admin_request():
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the platform administrator sees captured problems.")
+    return str(user_id)
+
+
+PlatformAdmin = Annotated[str, Depends(platform_admin_only)]
+
+
 def _to_out(i) -> ClientErrorIssueOut:
     return ClientErrorIssueOut(
         id=str(i.id),
@@ -193,7 +212,7 @@ def _to_out(i) -> ClientErrorIssueOut:
 
 @router.get("/", response_model=ClientErrorPage)
 async def list_issues(
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -212,7 +231,7 @@ async def list_issues(
 
 @router.get("/unread-count/")
 async def unread_count(
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
 ) -> dict[str, int]:
     """Unread issue count for the header badge (single fast indexed query)."""
@@ -221,7 +240,7 @@ async def unread_count(
 
 @router.delete("/clear-all/")
 async def clear_all_issues(
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
 ) -> dict[str, int]:
     """Delete all journal rows and clear the header badge."""
@@ -233,7 +252,7 @@ async def clear_all_issues(
 @router.post("/{issue_id}/read/")
 async def mark_issue_read(
     issue_id: uuid.UUID,
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
 ) -> dict[str, bool]:
     """Mark one captured issue as read."""
@@ -245,7 +264,7 @@ async def mark_issue_read(
 
 @router.post("/read-all/")
 async def mark_all_issues_read(
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
 ) -> dict[str, int]:
     """Mark every journal row read — clears the header badge."""
@@ -255,7 +274,7 @@ async def mark_all_issues_read(
 @router.delete("/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_issue(
     issue_id: uuid.UUID,
-    _user_id: CurrentUserId,
+    _admin: PlatformAdmin,
     session: SessionDep,
 ) -> None:
     """Remove one journal row (hover-X in the inbox)."""
