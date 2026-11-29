@@ -32,8 +32,8 @@ def test_another_uplift_moves_only_the_lev_years():
     import refresh_sample as rs
 
     t24, t25, t26 = str(cs.FIRST_2025 - 10), str(cs.FIRST_2025 + 10), str(cs.FIRST_2026 + 10)
-    out = rs.refoot({t24: 200.0, t25: 130.0, t26: 50.0}, {2024: 1.3, 2025: 1.3})
-    assert round(out[t24], 6) == 130.0 and out[t25] == 130.0 and out[t26] == 50.0
+    out = rs.refoot({t24: 130.0, t25: 130.0, t26: 50.0}, {2024: 2.0, 2025: 1.3})   # the store is on x1.3
+    assert round(out[t24], 6) == 200.0 and out[t25] == 130.0 and out[t26] == 50.0
 
 
 def test_the_sampler_opens_the_database_read_only():

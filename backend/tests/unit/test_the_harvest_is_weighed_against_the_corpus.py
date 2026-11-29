@@ -22,8 +22,8 @@ def cs():
 
 
 def test_a_price_is_restated_in_euro_by_the_year_of_its_tender(cs):
-    assert cs.to_eur(195.583, "100051") == pytest.approx(200.0)      # up to 2024: x2.0 / 1.95583
-    assert cs.to_eur(195.583, "451934") == pytest.approx(200.0)      # the last number measured as 2024
+    assert cs.to_eur(195.583, "100051") == pytest.approx(130.0)      # every lev year: x1.3 / 1.95583 (2026-11-29)
+    assert cs.to_eur(195.583, "451934") == pytest.approx(130.0)      # the last number measured as 2024
     assert cs.to_eur(195.583, "451947") == pytest.approx(130.0)      # the first measured as 2025: x1.3 / 1.95583
     assert cs.to_eur(195.583, "537372") == pytest.approx(130.0)      # the last measured as 2025
     assert cs.to_eur(195.583, "561859") == 195.583                   # the first measured as 2026: as written
@@ -145,3 +145,37 @@ def test_a_currency_is_not_a_unit_of_measure(cs, tmp_path):
     out = cs.write_seed([_cluster([10.0, 11.0], 11.0, unit="лв.", roots=("v",)), _cluster([10.0, 11.0], 11.0, unit="час/лв", roots=("w",))],
                         tmp_path / "seed.json", "2026-11-28")
     assert out["rows"] == 0 and out["held_outside"] == {"the unit is a lump sum": 2}
+
+
+def test_one_lev_factor_for_every_year_in_the_seed_builder_and_in_the_feed_lane(cs):
+    """Operator ruling 2026-11-29: x1.3 everywhere. A 2024 tender and a 2025 tender that wrote the
+    same lev price give the same euro price - before, the 2024 one stood 1.54x above."""
+    import importlib
+    import sys
+    from pathlib import Path
+
+    assert cs.to_eur(100.0, "100051") == cs.to_eur(100.0, "500000") == pytest.approx(100.0 * 1.3 / 1.95583)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    lane = importlib.import_module("feed_tender_prices")
+    assert lane.BGN_UPLIFT == 1.3 == cs.UPLIFT[2024] == cs.UPLIFT[2025]
+    src = Path(lane.__file__).read_text(encoding="utf-8")
+    assert "2.0 if" not in src                                       # no year-aware x2.0 left in the lane
+
+
+def test_the_seed_builder_does_not_weigh_the_harvest_against_its_own_rows():
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "scripts" / "pairing" / "corpus_side.py").read_text(encoding="utf-8")
+    assert "coalesce(metadata->>'learned_from', '') <> %s" in src and "(OWN_LANE,)" in src
+
+
+def test_only_the_rows_of_a_lane_its_seed_no_longer_states_are_retired():
+    import importlib
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    lane = importlib.import_module("feed_tender_prices")
+    rows = [("MED-A", "median_lane"), ("MED-B", "median_lane"), ("T-1", "eop_won_tender_harvest"), ("X-9", "")]
+    assert lane.absent_from_statement(rows, {"median_lane": {"MED-A", "MED-C"}}) == ["MED-B"]
+    assert lane.absent_from_statement(rows, {}) == []                # a seed with no lane tag retires nothing

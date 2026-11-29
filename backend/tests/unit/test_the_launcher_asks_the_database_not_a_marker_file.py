@@ -77,3 +77,17 @@ def test_with_the_database_answering_the_migration_check_runs(lc, tmp_path, monk
 def test_no_liveness_decision_reads_the_marker_file():
     src = LAUNCHER.read_text(encoding="utf-8")
     assert '"postmaster.pid").exists()' not in src
+
+
+def test_a_restart_brings_the_database_back_before_the_app(lc, monkeypatch):
+    """2026-11-29: the app did not stop gracefully, so the stop path shut PostgreSQL down cleanly -
+    and `restart` then started the app against a closed port. The stack stayed down."""
+    order = []
+    monkeypatch.setattr(lc, "_contract", lambda: {})
+    monkeypatch.setattr(lc, "_bake_v2_index", lambda env: None)
+    monkeypatch.setattr(lc, "_migrate_if_pending", lambda env: 0)
+    monkeypatch.setattr(lc, "cmd_stop", lambda: order.append("stop") or 0)
+    monkeypatch.setattr(lc, "_start_pg_if_down", lambda: order.append("database"))
+    monkeypatch.setattr(lc, "cmd_start", lambda: order.append("app") or 0)
+    assert lc.cmd_restart() == 0
+    assert order == ["stop", "database", "app"]
