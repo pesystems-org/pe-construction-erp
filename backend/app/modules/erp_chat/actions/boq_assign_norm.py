@@ -135,10 +135,12 @@ async def _apply_norm_to_line(
             }
 
     from app.modules.boq.tender_package import (
-        classify_inhouse_trade,
         conform_2dec_recipe_with_params,
+        inhouse_recipe_rows,
     )
-    fa_title, l_rows, m_rows, mat_rows, _ = classify_inhouse_trade(desc)
+    # Same template as Авто-нормирай, machines the work needs included (2026-12-03).
+    tpl = await inhouse_recipe_rows(ctx.session, desc, None, unit)
+    fa_title, l_rows, m_rows, mat_rows = tpl["title"], tpl["labor"], tpl["machinery"], tpl["materials"]
     conformed = conform_2dec_recipe_with_params(l_rows, m_rows, mat_rows, max(0.50, rate_f))
     fa_code = j_clean if j_clean.upper().startswith(("ФА-", "РЦ")) else f"ФА-{ordinal}"
     final_title = norm_name or fa_title

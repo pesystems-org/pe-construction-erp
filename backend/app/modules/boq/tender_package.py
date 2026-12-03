@@ -653,6 +653,50 @@ def classify_inhouse_trade(description: str, section: str | None = None) -> tupl
     )
 
 
+async def inhouse_recipe_rows(
+    session: AsyncSession,
+    description: str,
+    section_context: str | None,
+    unit: str | None,
+) -> dict[str, Any]:
+    """The in-house analysis template for a line, with the machines its work
+    needs (2026-12-03).
+
+    ``classify_inhouse_trade`` knows a lift only for прожектор / осветител /
+    пилон; everything else got a worker and one lump of materials - a pole
+    taken down without a crane, a mechanized trench without an excavator.
+    ``machinery_demand`` reads which machines the line's work needs; each
+    one the template lacks is added with the OBSERVED basis (median rate per
+    машиносмяна and median quantity per unit of work over the awarded
+    analyses). A class with no observation for the line's unit is reported
+    in ``machinery_unobserved`` and gets no row - never a typed guess.
+    """
+    from app.modules.norm_expansion.machinery import (
+        machine_rows_for,
+        machinery_demand,
+        observed_machine_basis,
+    )
+
+    title, l_rows, m_rows, mat_rows, sched = classify_inhouse_trade(description, section_context)
+    demand = machinery_demand(description)
+    unobserved: list[str] = []
+    if demand:
+        basis = await observed_machine_basis(session)
+        extra, unobserved = machine_rows_for(demand, unit, basis, list(m_rows))
+        if extra:
+            m_rows = list(m_rows) + extra
+            sched = list(sched) + [(r[0], 1) for r in extra]
+    return {
+        "title": title,
+        "labor": l_rows,
+        "machinery": m_rows,
+        "materials": mat_rows,
+        "schedule_machinery": sched,
+        "machinery_demand": sorted(demand),
+        "machinery_unobserved": unobserved,
+    }
+
+
 def conform_2dec_recipe_with_params(
     l_rows: list[tuple[str, str, float, float]],
     m_rows: list[tuple[str, str, float, float]],
@@ -1215,7 +1259,8 @@ async def apply_inhouse_company_analysis_to_position(
     """
     import json as _json
 
-    norm_title, l_rows, m_rows, mat_rows, _ = classify_inhouse_trade(description, section_context)
+    tpl = await inhouse_recipe_rows(session, description, section_context, unit)
+    norm_title, l_rows, m_rows, mat_rows = tpl["title"], tpl["labor"], tpl["machinery"], tpl["materials"]
     conformed = conform_2dec_recipe_with_params(
         l_rows,
         m_rows,
@@ -1310,6 +1355,9 @@ async def apply_inhouse_company_analysis_to_position(
             "direct": str(conformed["direct"]),
         },
         "derived_unit_rate": str(conformed["final_rate"]),
+        # which machines the work needs, and any the observed basis could not price
+        "machinery_demand": tpl["machinery_demand"],
+        "machinery_unobserved": tpl["machinery_unobserved"],
     }
     md["sec_price_breakdown"] = {
         "labor_total": conformed["l_sum"],
@@ -1498,7 +1546,9 @@ async def _build_5_files_from_db_boq(
         # Resolve СЕК/УСН norm vs. Фирмен анализ (fast path for large BOQs: reuse stored norm_jifwr/norm_analysis when present)
         norm_code = str(md.get("norm_jifwr") or "").strip()
         na_stored = md.get("norm_analysis") or {}
-        norm_title, l_t, m_t, mat_t, mach_sched = classify_inhouse_trade(desc, sec_title)
+        tpl = await inhouse_recipe_rows(session, desc, sec_title, u_raw)
+        norm_title, l_t, m_t, mat_t = tpl["title"], tpl["labor"], tpl["machinery"], tpl["materials"]
+        mach_sched = tpl["schedule_machinery"]
         if norm_code and norm_code != "Анализ" and na_stored.get("norm_name"):
             norm_title = str(na_stored.get("norm_name"))
         elif len(rows) <= 250 and not is_modern_non_sek_item(desc):

@@ -2832,6 +2832,9 @@ export interface NormCandidate {
    *  material covering the delivered object, so it prices the install
    *  only - it cannot be the line's answer alone. */
   supply_missing?: boolean;
+  /** The line's work needs a machine (lift, crane, excavator, truck) and
+   *  this norm's recipe lists no machinery - nudged down, never hidden. */
+  machinery_missing?: boolean;
   /** Injected because the operator picked/stored it - it never scored
    *  into the candidate list, so it carries no score. */
   picked?: boolean;
@@ -3096,6 +3099,8 @@ export interface NormPrecedentCandidate {
   /** Composite 'доставка и монтаж' line: the анализ prices the install
    *  only - no delivered-object ingredient. Evidence, never canon. */
   supply_missing?: boolean;
+  /** The line's work needs a machine and this анализ lists no machinery. */
+  machinery_missing?: boolean;
   /** True on the one complete+compatible+spec-clean recipe that
    *  canon-prices. */
   canon: boolean;

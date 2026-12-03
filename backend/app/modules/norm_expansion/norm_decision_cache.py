@@ -171,8 +171,16 @@ def decision_key(
         _exact(section_context),
         "" if min_score is None else f"{float(min_score):.4f}",
     )
-    raw = repr(fields) + "##" + ctx + "##" + repr(exact)
+    raw = repr(fields) + "##" + ctx + "##" + repr(exact) + "##" + DECISION_LOGIC
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# The rules that made a stored verdict. Bumped whenever Авто-нормирай's choice
+# changes, so a verdict decided under the old rules is a miss, never a replay.
+# mech-v1 (2026-12-03): the analyses search starts from the line's own words,
+# and a machine-carrying candidate wins over a machine-less one when the
+# line's work needs a machine.
+DECISION_LOGIC = "mech-v1"
 
 
 async def lookup(

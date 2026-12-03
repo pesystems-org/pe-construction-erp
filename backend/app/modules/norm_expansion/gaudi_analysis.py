@@ -80,6 +80,7 @@ from app.modules.cost_match.matcher import (
 from app.modules.cost_match.work_catalog import canonical_work, definitions
 from app.modules.cost_match.source_labels import extract_tender_id
 from app.modules.cost_match.vocab.materials_bg import material_covers
+from app.modules.norm_expansion.machinery import machinery_demand, precedent_has_machinery
 
 logger = logging.getLogger(__name__)
 
@@ -2271,6 +2272,22 @@ async def norm_candidates(
                 reverse=True,
             )
 
+    # Machinery demand (2026-12-03): the line names work that cannot be done
+    # without a machine (a luminaire on a 9 m pole, a mechanized trench, a
+    # pole taken down). A norm whose recipe lists no machinery (group 2) is
+    # half an answer for it - flagged and nudged below a machine-carrying
+    # rival, never hidden: the book may simply not list the lift.
+    demand = machinery_demand(description)
+    if demand and out:
+        rec_map, _ = await _ensure_resrec_cache(session)
+        for c in out:
+            c["machinery_demand"] = sorted(demand)
+            c["machinery_missing"] = not any(
+                g == 2 for _k, g, _q in rec_map.get(c["jifwr"], ())
+            )
+            if c["machinery_missing"]:
+                c["score"] = round(c["score"] * _MACHINERY_MISSING_PENALTY, 4)
+
     # Final order reflects every adjustment above: spec/material penalties
     # and boosts only change scores - without this pass a penalised row
     # could still surface above its rival when no later stage re-sorted.
@@ -2291,6 +2308,11 @@ async def norm_candidates(
 # gets only a mild tie-break nudge (0.92), never a 0.25 amputation - an
 # install norm is still the right semantic work recipe.
 _SUPPLY_MISSING_PENALTY = 0.92
+
+# A recipe with no machinery for a line whose work needs a machine
+# (machinery.machinery_demand): the same mild nudge - visible, outranked by
+# a machine-carrying rival of similar evidence, never removed.
+_MACHINERY_MISSING_PENALTY = 0.92
 
 
 def _composite_line_stems(line_text: str) -> frozenset[str]:
@@ -3351,12 +3373,20 @@ async def _annotate_search_rows(
             [r["jifwr"] for r in out],
             _composite_line_stems(line_text),
         )
+    demand = machinery_demand(line_text)
+    rec_map: dict[str, Any] = {}
+    if demand:
+        rec_map, _ = await _ensure_resrec_cache(session)
     for r in out:
         r["spec_conflicts"] = (
             spec_conflicts(line_text, r["name"]) if specs else []
         )
         if composite:
             r["supply_missing"] = r["jifwr"] not in covered
+        if demand:
+            r["machinery_missing"] = not any(
+                g == 2 for _k, g, _q in rec_map.get(r["jifwr"], ())
+            )
     return out
 
 
@@ -4062,6 +4092,7 @@ async def precedent_search(
     line_specs = extract_specs(line_text) if line_text else {}
     composite = _is_composite_supply_line(line_text)
     stems = _composite_line_stems(line_text) if composite else frozenset()
+    line_demand = machinery_demand(line_text)
     out: list[dict[str, Any]] = []
     seen_nm: set[str] = set()
     for r in rows:
@@ -4091,6 +4122,8 @@ async def precedent_search(
                 not declares_supply(p["name"])
                 and not _prec_covers_object(rec, stems)
             )
+        if line_demand:
+            p["machinery_missing"] = not precedent_has_machinery(rec.get("resources"))
         out.append(p)
     return out
 
@@ -4365,6 +4398,7 @@ def _shape_precedents(
     obj_stems: frozenset[str] = (
         _composite_line_stems(line_text) if composite else frozenset()
     )
+    line_demand = machinery_demand(line_text)
     out: list[dict[str, Any]] = []
     for r in rows:
         rec = dict(r)
@@ -4377,6 +4411,9 @@ def _shape_precedents(
             and not declares_supply(p["name"])
             and not _prec_covers_object(rec, obj_stems)
         )
+        # flag only - the anchored set's canon order is not touched
+        if line_demand:
+            p["machinery_missing"] = not precedent_has_machinery(rec.get("resources"))
         out.append(p)
     out.sort(
         key=lambda p: (
@@ -4529,7 +4566,13 @@ async def _prec_index(session: AsyncSession) -> dict[str, Any]:
         rows = (
             await session.execute(
                 text(
-                    "SELECT id, name, name_fold, unit, instance_count "
+                    "SELECT id, name, name_fold, unit, instance_count, "
+                    # does the awarded analysis list any machine (2026-12-03):
+                    # the machinery-demand gate must rank before the top-N cut,
+                    # so the flag rides the light index, not the re-fetch.
+                    "EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN "
+                    "jsonb_typeof(resources) = 'array' THEN resources ELSE "
+                    "'[]'::jsonb END) r WHERE r->>'cls' = 'machinery') AS has_mech "
                     "FROM oe_norm_precedent WHERE name IS NOT NULL ORDER BY id"
                 )
             )
@@ -4577,6 +4620,7 @@ async def _prec_index(session: AsyncSession) -> dict[str, Any]:
                 "ncompact": ncompact,
                 "nunit": nunit,
                 "ncore": ncore,
+                "mech": bool(r.get("has_mech")),
             }
             for t in name_toks:
                 post_.setdefault(t, set()).add(pid)
@@ -4670,23 +4714,52 @@ async def precedent_suggestions(
         pmatched_memo[w] = res
         return res
 
-    # Expand query tokens with synonym group roots so register variants recall
-    search_words = set(qtoks) | set(ctx_toks)
-    for tok in qtoks:
-        for g in _syn_groups(tok):
-            search_words.update(r for r in _NORM_SYN_GROUPS[g] if len(r) >= 4)
-
-    word_hits = []
+    # Recall anchors are the LINE'S OWN WORDS (2026-12-03). Synonym roots
+    # still widen recall - 'почистване' must still reach analyses that only
+    # say 'изсичане' - but only inside the group of the line word they
+    # expand, never as anchors of their own. Before, every root of a word's
+    # synonym group was a standalone candidate and the rarest words were
+    # taken first: 'демонтаж' expands to 14 roots (събаряне, изваждане,
+    # изкореняване...) that are rarer than the line's nouns, so they filled
+    # the anchor slots and the survivor pool before 'осветително' or 'стълб'
+    # were ever read - line 1 of КСС1 got only 'Премахване на стъбло на
+    # дърво'. Measured: the pool held none of the line's own words on 45.7%
+    # of КСС1, 24.9% of rel3000test, 33.7% of HOLDOUT_KCC_ALL.
+    # A group ranks by its OWN word's posting size (the synonyms' size only
+    # when the line's word itself is absent from the analyses); section
+    # words follow the line's words.
     _breath = _LoopBreath()
-    for w in search_words:
+    line_groups: dict[str, set[str]] = {t: set() for t in qtoks}
+    for tok in sorted(qtoks):
+        for g in _syn_groups(tok):
+            line_groups[tok].update(
+                r for r in _NORM_SYN_GROUPS[g] if len(r) >= 4 and r not in qtoks
+            )
+
+    def _ids(w: str) -> set[str]:
+        pm = _pmatched(w)
+        return set().union(*(post[t] for t in pm)) if pm else set()
+
+    line_hits: list[tuple[int, str, set[str]]] = []
+    for owner in sorted(line_groups):
         if _now() >= _breath.deadline:
             await _breath.tick()
-        pm = _pmatched(w)
-        if pm:
-            word_hits.append((w, set().union(*(post[t] for t in pm))))
+        own_ids = _ids(owner)
+        ids = set(own_ids)
+        for r in sorted(line_groups[owner]):
+            ids |= _ids(r)
+        if ids:
+            line_hits.append((len(own_ids) if own_ids else len(ids), owner, ids))
+    ctx_hits: list[tuple[int, str, set[str]]] = []
+    for w in sorted(ctx_toks):
+        ids = _ids(w)
+        if ids:
+            ctx_hits.append((len(ids), w, ids))
     # Total order (F12): equal-df words used to tie in set/hash order, so the
     # anchor-word cutoff admitted a different pool on every process run.
-    word_hits.sort(key=lambda wh: (len(wh[1]), wh[0]))
+    line_hits.sort(key=lambda wh: (wh[0], wh[1]))
+    ctx_hits.sort(key=lambda wh: (wh[0], wh[1]))
+    word_hits = [(w, ids) for _, w, ids in line_hits] + [(w, ids) for _, w, ids in ctx_hits]
     surv: set[str] = set()
     # Direct exact/spaceless PDF hits always enter survival pool first
     for _k in (q_raw, q_unit, q_gcore):
@@ -4762,9 +4835,20 @@ async def precedent_suggestions(
         scored.append((min(s, 0.99), pid))
     if not scored:
         return []
+    # Machinery demand (2026-12-03): when the line's work cannot be done
+    # without a machine, an analysis listing none ranks below one that does -
+    # applied before the top-N cut, else a machine-carrying analysis just
+    # outside the cut never reaches the list. Never a veto: it stays visible.
+    demand = machinery_demand(description)
+
+    def _rank_s(s: float, pid: str) -> float:
+        if demand and not meta[pid].get("mech"):
+            return s * _MACHINERY_MISSING_PENALTY
+        return s
+
     # tier inside equal scores: many rows can tie at 1.0 and the top-N cut must keep the
     # word-for-word one (item 1 / F11)
-    scored.sort(key=lambda x: (-x[0], -exact_tier.get(x[1], 0), x[1]))
+    scored.sort(key=lambda x: (-_rank_s(x[0], x[1]), -exact_tier.get(x[1], 0), x[1]))
     top = scored[: limit * 2]
 
     rows = (
@@ -4808,6 +4892,10 @@ async def precedent_suggestions(
             and not declares_supply(p["name"])
             and not _prec_covers_object(rec, stems)
         )
+        p["machinery_demand"] = sorted(demand)
+        p["machinery_missing"] = bool(demand) and not precedent_has_machinery(rec.get("resources"))
+        if p["machinery_missing"]:
+            p["score"] = round(p["score"] * _MACHINERY_MISSING_PENALTY, 4)
         out.append(p)
     # Operator decision 2026-11-23: an exact-name analysis ranks above recipe completeness -
     # an incomplete one still shows capped at 0.65, so the gap stays visible.

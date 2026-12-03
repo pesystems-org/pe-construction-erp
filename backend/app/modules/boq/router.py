@@ -251,6 +251,7 @@ from app.modules.boq.service import (
 from app.modules.boq.units import is_lump_sum_unit, to_gaeb_unit_code
 from app.modules.cost_match.source_labels import extract_tender_id
 from app.modules.costs.repository import CostItemRepository
+from app.modules.norm_expansion.machinery import machinery_demand
 from app.modules.measurement.presets import PRESETS as MEASUREMENT_PRESETS
 from app.modules.price_breakdown.presets import PRESETS as PRICE_BREAKDOWN_PRESETS
 
@@ -11110,13 +11111,25 @@ async def apply_position_norm_analysis(
     metadata = dict(existing.metadata_ or {})
     metadata["resources"] = resources
     jifwrs_used = [a["jifwr"] for a in allocations]
-    # A фирмен анализ anchors no шифър - leave any stored one alone
-    # rather than erase it; the precedent audit block still records
-    # exactly which observed recipe priced the line.
+    # The in-house analysis's own СЕК ladder belongs to the analysis this
+    # apply replaces; the new one carries its ladder in norm_analysis.
+    metadata.pop("sec_price_breakdown", None)
     if jifwrs_used[0] is not None:
         metadata["norm_jifwr"] = jifwrs_used[0]
         metadata["norm_jifwrs"] = jifwrs_used
         metadata["norm_name"] = explosion["name"]
+    else:
+        # An awarded analysis with no resolved шифър replaces the previous
+        # analysis whole (2026-12-03): the шифър that analysis left behind -
+        # a norm the batch picked, an ФА-N - no longer prices the line, and
+        # left in place the bill kept naming the replaced, wrong norm. The
+        # authority's own шифър is the one exception: it is the legal
+        # основание the КСС declared, whatever analysis prices the line.
+        authority = (data.authority_jifwr or metadata.get("authority_jifwr") or "").strip()
+        stored = str(metadata.get("norm_jifwr") or "").strip()
+        if stored and stored != authority:
+            for _stale in ("norm_jifwr", "norm_jifwrs", "norm_name"):
+                metadata.pop(_stale, None)
     metadata["norm_analysis"] = {
         "jifwr": jifwrs_used[0],
         "jifwrs": jifwrs_used,
@@ -11780,6 +11793,23 @@ async def create_position_from_norm_recipe(
     }
 
 
+def _prefer_machinery(
+    passing: list[dict[str, Any]], demand: frozenset[str]
+) -> dict[str, Any] | None:
+    """The batch's pick among candidates that already passed its gates, in
+    their ranked order: when the line's work needs a machine, the first one
+    whose recipe carries machinery; otherwise (or when none does) the first.
+    A machine-less pick stays possible - the book may simply not list the
+    lift - but never ahead of a passing candidate that lists one."""
+    if not passing:
+        return None
+    if demand:
+        for c in passing:
+            if not c.get("machinery_missing"):
+                return c
+    return passing[0]
+
+
 @router.post(
     "/boqs/{boq_id}/norm-analysis/auto-apply",
     summary="Авто-нормирай и приведи КСС - batch norm apply over un-normed lines",
@@ -11968,6 +11998,7 @@ async def _auto_apply_chunk(
                     # decision cache sits between the two so repeat work
                     # - any phrasing, any bill - skips both searches.
                     memo_k = (desc, unit or "", section_context or "")
+                    demand = machinery_demand(desc)
                     cached_dec = decision_memo.get(memo_k)
                     sig_key: str | None = None
                     cache_hit: dict[str, Any] | None = None
@@ -12009,36 +12040,56 @@ async def _auto_apply_chunk(
                                 lane_session, desc, unit, context=section_context, limit=5
                             )
                         )
-                        best_norm = next(
-                            (
+                        best_norm = _prefer_machinery(
+                            [
                                 c
                                 for c in cands
                                 if c.get("unit_compatible")
                                 and not c.get("spec_conflicts")
                                 and float(c.get("score") or 0) >= max(data.min_score, 0.72)
-                            ),
-                            None,
+                            ],
+                            demand,
                         )
-                        if best_norm is not None and float(best_norm.get("score") or 0) >= 0.78:
+                        # A machine-less norm for work that needs a machine is not
+                        # strong enough to skip the awarded analyses (2026-12-03).
+                        if (
+                            best_norm is not None
+                            and float(best_norm.get("score") or 0) >= 0.78
+                            and not (demand and best_norm.get("machinery_missing"))
+                        ):
                             precs = []
                         else:
                             precs = await gaudi_analysis.precedent_suggestions(
                                 lane_session, desc, unit, context=section_context, limit=5
                             )
-                        best_prec = next(
-                            (
+                        best_prec = _prefer_machinery(
+                            [
                                 p
                                 for p in precs
                                 if p.get("recipe_complete")
                                 and p.get("unit_compatible")
                                 and float(p.get("score") or 0) >= data.min_score
-                            ),
-                            None,
+                            ],
+                            demand,
                         )
                         decision_memo[memo_k] = (best_norm, best_prec, cands)
                     body: dict[str, Any]
+                    # Machinery demand decides between a norm and an analysis
+                    # before the score does: the one that carries the machine
+                    # the work needs wins over the one that does not.
+                    norm_gap = bool(
+                        demand and best_norm is not None and best_norm.get("machinery_missing")
+                    )
+                    prec_gap = bool(
+                        demand and best_prec is not None and best_prec.get("machinery_missing")
+                    )
                     if best_norm is not None and (
-                        best_prec is None or float(best_prec.get("score") or 0) < 0.92
+                        best_prec is None
+                        or (prec_gap and not norm_gap)
+                        or (
+                            float(best_prec.get("score") or 0) < 0.92
+                            and not (norm_gap and not prec_gap)
+                        )
                     ):
                         best_prec = None
                         body = {
@@ -12054,14 +12105,14 @@ async def _auto_apply_chunk(
                             "supply_skipped": True,
                         }
                     else:
-                        best_norm = next(
-                            (
+                        best_norm = _prefer_machinery(
+                            [
                                 c
                                 for c in cands
                                 if c.get("unit_compatible")
                                 and float(c.get("score") or 0) >= data.min_score
-                            ),
-                            None,
+                            ],
+                            demand,
                         )
                         if best_norm is None:
                             pos_rate = float(_decimal_param(pos["unit_rate"]) or Decimal("0"))
@@ -12216,6 +12267,13 @@ async def _auto_apply_chunk(
                             "norm_name": chosen_name[:140],
                             "score": chosen_score,
                             "scaled_to_kcc": bool(out.get("scaled_to_kcc")),
+                            # the work needs a machine and the applied recipe lists none
+                            "machinery_missing": bool(
+                                demand
+                                and (best_prec if best_prec is not None else best_norm).get(
+                                    "machinery_missing"
+                                )
+                            ),
                         },
                         bool(out.get("scaled_to_kcc")),
                         pending_store,

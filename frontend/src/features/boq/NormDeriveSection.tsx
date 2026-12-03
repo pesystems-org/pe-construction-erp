@@ -95,6 +95,7 @@ function normOptionLabel(c: NormCandidate, searched?: boolean): string {
     `${c.op_mismatch ? ' ⚠ вид работа' : ''}` +
     `${(c.spec_conflicts ?? []).length ? ' ⚠ спец' : ''}` +
     `${c.supply_missing ? ' ⚠ без доставка' : ''}` +
+    `${c.machinery_missing ? ' ⚠ без механизация' : ''}` +
     `${c.suspect_recipe ? ' ⚠ норма' : ''}` +
     `${c.empty_recipe ? ' ⚠ без норма' : ''}` +
     `${c.also_jifwrs?.length ? ` (+${c.also_jifwrs.length} клона)` : ''}` +
@@ -293,7 +294,8 @@ function NormSelect({
                       `${p.recipe_complete ? '' : ' ⚠ непълна'}` +
                       `${p.unit_compatible ? '' : ' ⚠ мярка'}` +
                       `${(p.spec_conflicts ?? []).length ? ' ⚠ спец' : ''}` +
-                      `${p.supply_missing ? ' ⚠ без доставка' : ''}`}
+                      `${p.supply_missing ? ' ⚠ без доставка' : ''}` +
+                      `${p.machinery_missing ? ' ⚠ без механизация' : ''}`}
                   </button>
                 ))}
             </>
@@ -367,7 +369,8 @@ function NormSelect({
                     `${p.recipe_complete ? '' : ' ⚠ непълна'}` +
                     `${p.unit_compatible ? '' : ' ⚠ мярка'}` +
                     `${(p.spec_conflicts ?? []).length ? ' ⚠ спец' : ''}` +
-                    `${p.supply_missing ? ' ⚠ без доставка' : ''}`}
+                    `${p.supply_missing ? ' ⚠ без доставка' : ''}` +
+                    `${p.machinery_missing ? ' ⚠ без механизация' : ''}`}
                 </option>
               ))}
             </optgroup>
@@ -830,7 +833,8 @@ function NormHubDialog({
                       `${p.recipe_complete ? '' : ' ⚠ непълна'}` +
                       `${p.unit_compatible ? '' : ' ⚠ мярка'}` +
                       `${(p.spec_conflicts ?? []).length ? ' ⚠ спец' : ''}` +
-                      `${p.supply_missing ? ' ⚠ без доставка' : ''}`}
+                      `${p.supply_missing ? ' ⚠ без доставка' : ''}` +
+                      `${p.machinery_missing ? ' ⚠ без механизация' : ''}`}
                   </span>
                   <button
                     type="button"
