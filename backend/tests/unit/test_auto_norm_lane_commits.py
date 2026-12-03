@@ -280,3 +280,162 @@ def test_cancel_stops_after_the_current_chunk_and_items_page(monkeypatch: pytest
     assert 0 < final["processed"] < 1000
     assert final["items_from"] == 10 and len(final["items"]) == final["items_total"] - 10
     assert bulk_lock.holder(boq) is None
+
+
+# ── 2026-12-03: a size-conflicted analysis is never auto-applied ─────────────────────────────
+
+
+def _analysis(pid: int, score: float, conflicts: list[str]) -> dict[str, Any]:
+    return {"id": str(uuid.UUID(int=pid)), "name": f"анализ {pid}", "score": score,
+            "recipe_complete": True, "unit_compatible": True, "spec_conflicts": conflicts,
+            "machinery_missing": False}
+
+
+def test_a_size_conflicted_analysis_is_never_auto_applied(
+    fakes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The batch already refused a size-conflicted УСН norm; it took a size-conflicted analysis
+    whenever it scored >= min_score ('RACK 15U' -> 'RACK 4U' at 0.82). The clean analysis below it
+    is taken instead; with none, the line goes to the in-house analysis, never the wrong size."""
+    from app.modules.boq import tender_package
+    from app.modules.norm_expansion import gaudi_analysis
+
+    picked: list[str] = []
+    inhouse: list[str] = []
+    offered: list[list[dict[str, Any]]] = [[_analysis(1, 0.95, ["diameter"]), _analysis(2, 0.85, [])]]
+
+    async def _no_norms(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def _precs(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return offered[0]
+
+    async def _apply(position_id: uuid.UUID, req: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+        picked.append(str(req.precedent_id))
+        return {"scaled_to_kcc": False}
+
+    async def _inhouse(_s: Any, position_id: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+        inhouse.append(position_id)
+        return {"jifwr": "FA-1", "norm_name": "фирмен анализ"}
+
+    monkeypatch.setattr(gaudi_analysis, "norm_candidates", _no_norms)
+    monkeypatch.setattr(gaudi_analysis, "precedent_suggestions", _precs)
+    monkeypatch.setattr(R, "apply_position_norm_analysis", _apply)
+    monkeypatch.setattr(tender_package, "apply_inhouse_company_analysis_to_position", _inhouse)
+
+    _run(_rows(2))  # row 0 is unpriced, row 1 is the line
+    assert picked == [str(uuid.UUID(int=2))] and inhouse == []
+
+    offered[0] = [_analysis(1, 0.95, ["diameter"])]
+    picked.clear()
+    _run(_rows(2))
+    assert picked == [] and len(inhouse) == 1
+
+
+def test_the_last_resort_never_takes_a_size_conflicted_norm(
+    fakes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no clean norm and no clean analysis the batch fell back to ANY norm scoring >= min_score
+    - size unchecked: 'ТОПЛОИЗОЛАЦИЯ НА ТРЪБИ ф 20' landed on 'ТОПЛОИЗОЛАЦИЯ Ø110'. The last resort
+    now refuses a size conflict too; a clean one is still taken."""
+    from app.modules.boq import tender_package
+    from app.modules.norm_expansion import gaudi_analysis
+
+    applied_norms: list[str] = []
+    inhouse: list[str] = []
+    norms: list[list[dict[str, Any]]] = [[
+        {"jifwr": "9999000110", "score": 0.81, "name": "ТОПЛОИЗОЛАЦИЯ Ø110", "unit_compatible": True,
+         "spec_conflicts": ["diameter"]},
+    ]]
+
+    async def _norms(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return norms[0]
+
+    async def _precs(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return [_analysis(1, 0.95, ["diameter"])]
+
+    async def _apply(position_id: uuid.UUID, req: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+        applied_norms.append(str(req.jifwr))
+        return {"scaled_to_kcc": False}
+
+    async def _inhouse(_s: Any, position_id: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+        inhouse.append(position_id)
+        return {"jifwr": "FA-1", "norm_name": "фирмен анализ"}
+
+    monkeypatch.setattr(gaudi_analysis, "norm_candidates", _norms)
+    monkeypatch.setattr(gaudi_analysis, "precedent_suggestions", _precs)
+    monkeypatch.setattr(R, "apply_position_norm_analysis", _apply)
+    monkeypatch.setattr(tender_package, "apply_inhouse_company_analysis_to_position", _inhouse)
+
+    _run(_rows(2))
+    assert applied_norms == [] and len(inhouse) == 1
+
+    norms[0] = [{"jifwr": "9999000020", "score": 0.81, "name": "ТОПЛОИЗОЛАЦИЯ ф20",
+                 "unit_compatible": True, "spec_conflicts": []}]
+    inhouse.clear()
+    _run(_rows(2))
+    assert applied_norms == ["9999000020"] and inhouse == []
+
+
+# ── 2026-12-03: a candidate naming another work or object is never auto-applied ──────────────
+
+
+def test_a_work_conflicted_candidate_is_never_auto_applied(
+    fakes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'демонтаж на ел. табло' took 'Доставка и монтаж на DC ел. табло'; 'Спирателен кран' took
+    the valve-chamber norm 'ГЪРНЕ НА СПИРАТЕЛЕН КРАН'. Rows carrying work_conflicts are skipped in
+    all three filters - the norm pick, the analysis pick and the last resort - like size conflicts."""
+    from app.modules.boq import tender_package
+    from app.modules.norm_expansion import gaudi_analysis
+
+    applied: list[tuple[str, str]] = []
+    inhouse: list[str] = []
+    norms: list[list[dict[str, Any]]] = [[
+        {"jifwr": "9999000001", "score": 0.95, "name": "НАПРАВА И УКРЕПВАНЕ ГЪРНЕ НА СПИРАТЕЛЕН КРАН",
+         "unit_compatible": True, "spec_conflicts": [], "work_conflicts": ["object:valve:complement_in_candidate"]},
+        {"jifwr": "9999000002", "score": 0.86, "name": "ДОСТАВКА И МОНТАЖ НА СПИРАТЕЛЕН КРАН DN25",
+         "unit_compatible": True, "spec_conflicts": [], "work_conflicts": []},
+    ]]
+    precs: list[list[dict[str, Any]]] = [[]]
+
+    async def _norms(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return norms[0]
+
+    async def _precs(*_a: Any, **_k: Any) -> list[dict[str, Any]]:
+        return precs[0]
+
+    async def _apply(position_id: uuid.UUID, req: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+        applied.append(("norm", str(req.jifwr)) if req.jifwr else ("prec", str(req.precedent_id)))
+        return {"scaled_to_kcc": False}
+
+    async def _inhouse(_s: Any, position_id: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+        inhouse.append(position_id)
+        return {"jifwr": "FA-1", "norm_name": "фирмен анализ"}
+
+    monkeypatch.setattr(gaudi_analysis, "norm_candidates", _norms)
+    monkeypatch.setattr(gaudi_analysis, "precedent_suggestions", _precs)
+    monkeypatch.setattr(R, "apply_position_norm_analysis", _apply)
+    monkeypatch.setattr(tender_package, "apply_inhouse_company_analysis_to_position", _inhouse)
+
+    # 1. the norm pick skips the conflicted norm and takes the clean one below it
+    _run(_rows(2))
+    assert applied == [("norm", "9999000002")] and inhouse == []
+
+    # 2. the analysis pick: a conflicted 0.95 analysis is skipped, the clean 0.93 one is taken
+    norms[0] = []
+    a = _analysis(1, 0.95, [])
+    a["work_conflicts"] = ["operation:unmake:make"]
+    precs[0] = [a, _analysis(2, 0.93, [])]
+    applied.clear()
+    _run(_rows(2))
+    assert applied == [("prec", str(uuid.UUID(int=2)))] and inhouse == []
+
+    # 3. the last resort: no clean norm >= 0.78 path, no clean analysis - a conflicted norm
+    # is never the fallback either; the line goes to the in-house analysis
+    norms[0] = [{"jifwr": "9999000003", "score": 0.81, "name": "ПЕРВАЗИ ДЪРВЕНИ", "unit_compatible": True,
+                 "spec_conflicts": [], "work_conflicts": ["operation:unmake:make"]}]
+    precs[0] = [a]
+    applied.clear()
+    _run(_rows(2))
+    assert applied == [] and len(inhouse) == 1

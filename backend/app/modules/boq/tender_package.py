@@ -1553,8 +1553,15 @@ async def _build_5_files_from_db_boq(
             norm_title = str(na_stored.get("norm_name"))
         elif len(rows) <= 250 and not is_modern_non_sek_item(desc):
             cands = await gaudi_analysis.norm_candidates(session, desc, u_raw, context=sec_title, limit=3)
+            # the same refusals as Авто-нормирай: never a norm of another size, work or object
             best_c = next(
-                (c for c in cands if c.get("unit_compatible") and not c.get("spec_conflicts") and float(c.get("score") or 0) >= req.sek_min_score),
+                (
+                    c for c in cands
+                    if c.get("unit_compatible")
+                    and not c.get("spec_conflicts")
+                    and not c.get("work_conflicts")
+                    and float(c.get("score") or 0) >= req.sek_min_score
+                ),
                 None,
             )
             if best_c is not None:

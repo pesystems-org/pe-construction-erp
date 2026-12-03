@@ -67,11 +67,23 @@ _now = time.perf_counter
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.cost_match.bulgarian import deabbreviate
+from app.modules.cost_match.bulgarian import (
+    _ANY_OBJECT_RE,
+    _ANY_OP_RE,
+    _EXCLUDE,
+    _OBJECT_RES,
+    _OP_RES as _BG_OP_RES,
+    _SEQ_CLAUSE_RE,
+    _TAIL,
+    _normalized_parse_text,
+    deabbreviate,
+    parse_work,
+)
+from app.modules.cost_match.vocab.operations_bg import op_families
 from app.modules.cost_match.matcher import (
     _unit_key,
     comma_head,
-    extract_specs,
+    comparable_specs,
     normalize_text,
     spec_conflicts,
     unit_rate_factor,
@@ -440,7 +452,266 @@ def _cached_canonical_obj(text: str) -> str | None:
 
 @lru_cache(maxsize=131072)
 def _cached_extract_specs(text: str) -> dict[str, Any]:
-    return extract_specs(text)
+    # the comparison reading (inch sizes, bore brackets, ⌀) - never stored
+    return comparable_specs(text)
+
+
+# ── Work and object identity (2026-12-03) ────────────────────────────────────
+#
+# Both scorers measure word overlap; neither checked that a candidate names the
+# line's WORK and OBJECT. The analyses scorer had no operation check and read the
+# object only below 0.70 (its 0.78 floor lift then carried a 0.65 overlap to
+# 0.91); the norm scorer read a verbless norm name as silent on the operation;
+# and both took "the object" to be the first known object word, so a head noun
+# the vocabulary lacks was invisible ('ГЪРНЕ НА спирателен кран' read as the
+# valve). ``work_conflicts`` names the contradiction, one reason per law:
+#
+#   operation:<line>:<candidate>  a removal priced as a build or a build as a
+#       removal - the law compare_work already applies in the corpus lane. A
+#       verbless work name is a build (the bill convention _verbless_claims_install
+#       applies to lines), unless the section says removal.
+#   object:<obj>:complement_in_candidate | complement_in_line  the line's object
+#       stands in the candidate only as the на/за complement of another head noun
+#       ('БАТЕРИЯ НА мивка' for 'демонтаж на мивка'), or the mirror
+#       ('ТОПЛОИЗОЛАЦИЯ НА тръби' against 'тръби ПЕВП').
+#   label_line_no_shared_word  the line names no operation and no object, and
+#       the candidate shares none of its words - a synonym-only match ('ЗОНА 5'
+#       ~ 'терен') is not identity.
+#
+# The scorers nudge a flagged row like a size conflict and keep it visible;
+# Авто-нормирай never applies one.
+
+# Operations that build (the opposite of the unmake family). Repair, test and
+# the ancillary riders (haul, clean, excavate...) are neutral: 'подмяна' is
+# removal and build at once, hauling rides with either.
+_BUILD_OPS = frozenset({"install", "insulate", "reinforce", "weld", "grout", "prime", "connect"})
+# A verbal noun the vocabulary may not know ('теглене', 'изкъртване'): the text
+# names an operation, just not one the readers can classify.
+_DEVERBAL_RE = re.compile(r"(?:ване|яне|ане|ене|ние)$")
+_ID_WORD_RE = re.compile(r"[^\W\d_]+")
+# Words, numbers and the punctuation that ends a phrase. A dot is not one:
+# 'бет. елементи' is an abbreviation inside the noun phrase.
+_ID_TOKEN_RE = re.compile(r"[^\W\d_]+|\d\S*|[,;:()\[\]/\-–—]")
+_ID_PREPS = frozenset({
+    "на", "за", "с", "със", "от", "в", "във", "по", "до", "при", "под", "над",
+    "към", "върху", "около", "между", "чрез",
+})
+_ID_COMPLEMENT_PREPS = frozenset({"на", "за"})
+# Function words that lead a work name but never head its noun phrase: the norm
+# books' 'СЪЩО НА ...' (same, for ...) and manner adverbs; 'на място' (in situ)
+# is the operation's manner, never a head noun ('ИЗЛИВАНЕ НА МЯСТО НА БЕТОН').
+_ID_LEAD_FUNCTION = frozenset({"също", "ръчно", "машинно", "механизирано"})
+_ID_IN_SITU = "място"
+_OBJECT_PATTERNS: dict[str, re.Pattern[str]] = dict(_OBJECT_RES)
+
+
+@lru_cache(maxsize=131072)
+def _work_head_text(text: str) -> str:
+    """The work clause: the KCC wrap-up tail and the включително/съгласно tail cut,
+    normalized the way parse_work reads text (punctuation kept)."""
+    norm = _normalized_parse_text(_KCC_TAIL_CUT_RE.sub("", text or ""))
+    marker = _TAIL.search(norm)
+    return norm[: marker.start()] if marker else norm
+
+
+@lru_cache(maxsize=65536)
+def _is_op_word(word: str) -> bool:
+    return bool(
+        _op_families(word)
+        or _ANY_OP_RE.match(word)
+        or _WORK_VERB_EXTRA.match(word)
+        or _DEVERBAL_RE.search(word)
+    )
+
+
+def _first_word(text: str) -> str:
+    m = _ID_WORD_RE.search(text)
+    return m.group(0) if m else ""
+
+
+@lru_cache(maxsize=131072)
+def _clause_op_families(head: str) -> frozenset[str]:
+    """The operation families parse_work reads in a work clause - its operation
+    concepts, with the 'без ...' exclusions and the преди/след sequence clauses
+    removed - read without the rest of parse_work (the full parse costs ~1.7 ms a
+    text and the guard reads every candidate). Its object-bound verb patterns are
+    left out: an unread verb gives no verdict, never a conflict."""
+    positive = head
+    if _SEQ_CLAUSE_RE.search(positive):
+        stripped = _SEQ_CLAUSE_RE.sub(" ", positive)
+        if _ANY_OP_RE.search(stripped) or _ANY_OBJECT_RE.search(stripped):
+            positive = stripped
+    positive = _EXCLUDE.sub(" ", positive)
+    return frozenset(op_families({v for v, p in _BG_OP_RES if p.search(positive)}))
+
+
+@lru_cache(maxsize=131072)
+def _work_direction(text: str, context: str) -> tuple[str, bool]:
+    """('unmake' | 'make' | 'mixed' | 'other', read_by_convention)."""
+    head = _work_head_text(text)
+    fam = _clause_op_families(head)
+    gfam = _op_families(head)
+    unmake = "unmake" in fam or "demolition" in gfam
+    make = bool((fam & _BUILD_OPS) or "installation" in gfam)
+    if unmake and make:
+        return "mixed", False
+    if unmake:
+        return "unmake", False
+    if make:
+        return "make", False
+    if fam or gfam or _DEVERBAL_RE.search(_first_word(head)):
+        return "other", False
+    if context and (
+        "demolition" in _op_families(context)
+        or "unmake" in _clause_op_families(_work_head_text(context))
+    ):
+        return "unmake", True
+    return "make", True
+
+
+def _misspelt_op(verbless: str, other: str) -> bool:
+    """A side read as verbless whose first word misspells the other side's
+    operation word ('демонаж' / 'демонтаж') does name that operation."""
+    word = _first_word(_work_head_text(verbless))
+    if len(word) < 5:
+        return False
+    return any(
+        _stem_match(word, o)
+        for o in _ID_WORD_RE.findall(_work_head_text(other))
+        if _is_op_word(o)
+    )
+
+
+def _id_lead_end(toks: list[tuple[str, int, int]]) -> int:
+    """Index of the first token after the lead zone: operation and supply words with
+    their 'и'/'на'/',' connectors, single shorthand letters ('д. и м.' - the
+    normalizer already expands д-ка/м-ж/дост.; two letters are objects: СК, ОК, ПХ),
+    lead function words."""
+    i = 0
+    while i < len(toks):
+        w = toks[i][0]
+        is_word = w[0].isalpha()
+        if w in ("и", "или", ",") or w in _ID_LEAD_FUNCTION or (
+            is_word and (_is_op_word(w) or _SUPPLY_DECLARE_RE.match(w))
+        ):
+            i += 1
+        elif w == "на" and i > 0:
+            i += 2 if i + 1 < len(toks) and toks[i + 1][0] == _ID_IN_SITU else 1
+        elif is_word and len(w) == 1 and w not in _ID_PREPS:
+            i += 1
+        else:
+            break
+    return i
+
+
+@lru_cache(maxsize=131072)
+def _object_role(text: str, obj: str) -> str | None:
+    """What the text FIRST says about ``obj``: None (absent), 'head' (inside the
+    head noun phrase), 'complement' (in the на/за phrase - at most two modifiers,
+    no punctuation - right after a different head noun phrase) or 'direct'
+    (anything else)."""
+    pattern = _OBJECT_PATTERNS.get(obj)
+    if pattern is None:
+        return None
+    main = _work_head_text(text)
+    first = next(
+        (m.start() + len(m.group(0)) - len(m.group(0).lstrip()) for m in pattern.finditer(main)),
+        None,
+    )
+    if first is None:
+        return None
+    toks = [(m.group(0), m.start(), m.end()) for m in _ID_TOKEN_RE.finditer(main)]
+    i = _id_lead_end(toks)
+    j = i
+    while (
+        j < len(toks)
+        and toks[j][0][0].isalpha()
+        and toks[j][0] not in _ID_PREPS
+        and not _is_op_word(toks[j][0])
+        and not _SUPPLY_DECLARE_RE.match(toks[j][0])
+    ):
+        j += 1
+    if j > i and toks[i][1] <= first < toks[j - 1][2]:
+        return "head"
+    if j == i or j >= len(toks) or toks[j][0] not in _ID_COMPLEMENT_PREPS:
+        return "direct"
+    phrase_starts = []
+    for k in range(j + 1, min(j + 4, len(toks))):
+        if not toks[k][0][0].isalpha():
+            break
+        phrase_starts.append(toks[k][1])
+    return "complement" if first in phrase_starts else "direct"
+
+
+@lru_cache(maxsize=65536)
+def _line_complement_objects(line: str) -> tuple[str, ...]:
+    """Objects the line names only as the на/за complement of its head
+    ('ТОПЛОИЗОЛАЦИЯ НА тръби': pipe) - read once per line."""
+    main = _work_head_text(line)
+    return tuple(
+        value for value, pattern in _OBJECT_RES
+        if pattern.search(main) and _object_role(line, value) == "complement"
+    )
+
+
+def _object_conflict(line: str, cand: str) -> str | None:
+    # Only the LINE is fully parsed (once per line); a candidate is read with one
+    # pattern per object in question.
+    lq = parse_work(_work_head_text(line)).object
+    if lq and _object_role(line, lq) in ("head", "direct") and _object_role(cand, lq) == "complement":
+        return f"object:{lq}:complement_in_candidate"
+    if lq is None or _object_role(cand, lq) is None:
+        # the mirror: the candidate's head noun phrase prices what the line names
+        # only as a complement, and the candidate never names the line's own object
+        for obj in _line_complement_objects(line):
+            if obj != lq and _object_role(cand, obj) == "head":
+                return f"object:{obj}:complement_in_line"
+    return None
+
+
+def _id_words(text: str) -> frozenset[str]:
+    return frozenset(
+        t for t in _tokens(_KCC_TAIL_CUT_RE.sub("", text or ""))
+        if len(t) >= _MIN_TOKEN_LEN and any(ch.isalpha() for ch in t)
+    )
+
+
+def _label_conflict(line: str, cand: str) -> str | None:
+    head = _work_head_text(line)
+    pw = parse_work(head)
+    if pw.operations or pw.object or _op_families(head):
+        return None
+    own = _id_words(line)
+    if not own:
+        return None
+    other = _id_words(cand)
+    if any(a == b or _stem_match(a, b) for a in own for b in other):
+        return None
+    return "label_line_no_shared_word"
+
+
+@lru_cache(maxsize=262144)
+def _work_conflicts_cached(line: str, cand: str, context: str) -> tuple[str, ...]:
+    out: list[str] = []
+    (dq, conv_q), (dc, conv_c) = _work_direction(line, context), _work_direction(cand, "")
+    if {dq, dc} == {"make", "unmake"}:
+        verbless = line if conv_q else (cand if conv_c else None)
+        if verbless is None or not _misspelt_op(verbless, cand if conv_q else line):
+            out.append(f"operation:{dq}:{dc}")
+    obj = _object_conflict(line, cand)
+    if obj:
+        out.append(obj)
+    label = _label_conflict(line, cand)
+    if label:
+        out.append(label)
+    return tuple(out)
+
+
+def work_conflicts(line: str | None, candidate: str | None, context: str | None = None) -> list[str]:
+    """Why ``candidate`` (a norm or awarded analysis name) prices a different work
+    or object than the bill ``line``; empty when nothing contradicts. ``context`` is
+    the line's section title (a verbless line under a demolition header is a removal)."""
+    return list(_work_conflicts_cached(line or "", candidate or "", context or ""))
 
 
 _RECALL_CAP = 40
@@ -874,6 +1145,11 @@ def hot_reload_norm_caches() -> dict[str, Any]:
     _prec_checked_at = 0.0
     _tokens.cache_clear()
     _op_families.cache_clear()
+    for _identity_cache in (
+        _work_head_text, _is_op_word, _clause_op_families, _work_direction, _object_role,
+        _line_complement_objects, _work_conflicts_cached,
+    ):
+        _identity_cache.cache_clear()
     try:
         from app.modules.cost_match.hash_lane import _ensure_fresh_dictionary, _load_dictionary, word_roots, head_word_roots, spec_set
         _load_dictionary.cache_clear()
@@ -2137,6 +2413,7 @@ async def norm_candidates(
             "op_mismatch": op_mismatch,
             "spec_conflicts": [],
             "material_conflicts": [],
+            "work_conflicts": [],
             "score": min(max(s, 0.0), 0.99),
             "unit_compatible": (
                 norm_unit_compatible(r[2], unit)
@@ -2188,18 +2465,32 @@ async def norm_candidates(
             c["material_conflicts"] = uncovered if c_mats else []
             if c["material_conflicts"]:
                 c["score"] = round(c["score"] * _SPEC_CONFLICT_PENALTY, 4)
+    # Work and object identity (2026-12-03): a norm that names another work or
+    # object ('ПЕРВАЗИ ДЪРВЕНИ' for 'демонтаж первази', 'ГЪРНЕ НА СПИРАТЕЛЕН КРАН'
+    # for a valve) gets the same nudge and stays visible; Авто-нормирай refuses it.
+    for c in out:
+        if _now() >= _breath.deadline:
+            await _breath.tick()
+        c["work_conflicts"] = work_conflicts(description, c["name"], context)
+        if c["work_conflicts"]:
+            c["score"] = round(c["score"] * _SPEC_CONFLICT_PENALTY, 4)
     qobj = qobj_early
     if qobj:
         for c in out:
             if _now() >= _breath.deadline:
                 await _breath.tick()
             cobj = _cached_canonical_obj(c["name"])
-            if cobj == qobj:
+            if cobj == qobj and any(w.startswith("object:") for w in c["work_conflicts"]):
+                # the shared object word is the complement of another head noun -
+                # the very misreading the same-object boost would reward
+                pass
+            elif cobj == qobj:
                 boosted = c["score"] * (1.0 + 0.8 * (1.0 - c["score"]))
                 if (
                     c["unit_compatible"]
                     and not c["op_mismatch"]
                     and not c["spec_conflicts"]
+                    and not c["work_conflicts"]
                     and boosted >= 0.45
                 ):
                     boosted = max(boosted, min(0.96, 0.75 + 0.25 * c["score"]))
@@ -2686,7 +2977,7 @@ async def supply_candidates(
         t for t in head.split()
         if len(t) >= _MIN_TOKEN_LEN and t not in _OP_TOKENS
     )
-    q_specs = extract_specs(description)
+    q_specs = comparable_specs(description)
     q_exterior = bool(_EXTERIOR_RE.search(description))
 
     pats = sorted(
@@ -3364,7 +3655,7 @@ async def _annotate_search_rows(
     """
     if not line_text or not out:
         return out
-    specs = extract_specs(line_text)
+    specs = comparable_specs(line_text)
     composite = _is_composite_supply_line(line_text)
     covered: set[str] = set()
     if composite:
@@ -4089,7 +4380,7 @@ async def precedent_search(
     # Typed/browse hits carry the same line warnings the scored block
     # does - a spec-off or install-only анализ stays browsable but is
     # never presented as clean evidence for the line it landed under.
-    line_specs = extract_specs(line_text) if line_text else {}
+    line_specs = comparable_specs(line_text) if line_text else {}
     composite = _is_composite_supply_line(line_text)
     stems = _composite_line_stems(line_text) if composite else frozenset()
     line_demand = machinery_demand(line_text)
@@ -4389,7 +4680,7 @@ def _shape_precedents(
     """Shared precedent-lane shaping: spec/supply flags, canon-first
     ordering, one row per folded name (a re-printed twin must never take
     [0].canon beside its own original)."""
-    line_specs = extract_specs(line_text) if line_text else {}
+    line_specs = comparable_specs(line_text) if line_text else {}
     # A composite 'доставка и монтаж' line cannot be canon-priced by an
     # анализ that covers only the install - the item's price is absent.
     # Same recipe test as the norm gate: the анализ's own material rows
@@ -4652,6 +4943,36 @@ async def _prec_index(session: AsyncSession) -> dict[str, Any]:
     return _prec_cache
 
 
+def _rival_material_conflicts(
+    q_mats: frozenset[str], name: str
+) -> list[str]:
+    """Line materials an analysis contradicts - the rival law (operator, 2026-12-03).
+
+    A conflict needs both sides to name a material the other does not
+    account for: an XPS line against an EPS analysis, 'бетонни блокчета'
+    against 'стъклени блокчета'. An analysis that names no material, or only
+    materials the line also names ('ламаринена шапка' for 'шапка от поц.
+    ламарина'), is silent on the rest - silence is never a conflict, as with
+    specs. Coverage both ways: a compound covers its parts (вароцимент
+    covers вар), so neither side's cover counts as a rival.
+    """
+    if not q_mats:
+        return []
+    c_mats = frozenset(_cached_canonical_work(name).materials or ())
+    if not c_mats:
+        return []
+    uncovered = q_mats - material_covers(c_mats)
+    if not uncovered:
+        return []
+    q_cover = material_covers(q_mats)
+    if not any(
+        m not in q_cover and not (material_covers(frozenset({m})) & q_mats)
+        for m in c_mats
+    ):
+        return []
+    return sorted(uncovered)
+
+
 async def precedent_suggestions(
     session: AsyncSession,
     description: str,
@@ -4801,7 +5122,7 @@ async def precedent_suggestions(
         un = _idf_n + len(meta)
         uidf = {t: math.log1p(un / d) for t, d in udf.items()}
 
-    q_specs = extract_specs(description)
+    q_specs = comparable_specs(description)
     composite = _is_composite_supply_line(description)
     stems = _composite_line_stems(description) if composite else frozenset()
 
@@ -4840,16 +5161,62 @@ async def precedent_suggestions(
     # applied before the top-N cut, else a machine-carrying analysis just
     # outside the cut never reaches the list. Never a veto: it stays visible.
     demand = machinery_demand(description)
+    # Size and material conflicts (2026-12-03): the same nudge the norm scorer
+    # gives a wrong-size or wrong-material norm, applied here before the cut -
+    # after it (and after the 0.78 floor lift) a conflicted 0.95 analysis
+    # still cleared 0.8 and a right one just below two conflicted rivals never
+    # reached the list. Never a veto: a conflicted analysis stays visible.
+    q_mats = frozenset(_cached_canonical_work(description).materials or ())
+    spec_conf: dict[str, list[str]] = {}
+    mat_conf: dict[str, list[str]] = {}
+    # Work and object identity (2026-12-03): the same nudge before the cut for an
+    # analysis that names another work or object - this scorer had no operation
+    # check and read the object only below 0.70 ('демонтаж на ел. табло' took
+    # 'Доставка и монтаж на DC ел. табло' at 0.95).
+    work_conf: dict[str, list[str]] = {}
 
-    def _rank_s(s: float, pid: str) -> float:
+    def _base_s(s: float, pid: str) -> float:
         if demand and not meta[pid].get("mech"):
             return s * _MACHINERY_MISSING_PENALTY
         return s
 
+    def _conflict_factor(pid: str) -> float:
+        name = meta[pid].get("name") or ""
+        spec_conf[pid] = spec_conflicts(description, name) if q_specs else []
+        mat_conf[pid] = _rival_material_conflicts(q_mats, name)
+        work_conf[pid] = work_conflicts(description, name, context)
+        f = 1.0
+        if spec_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        if mat_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        if work_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        return f
+
     # tier inside equal scores: many rows can tie at 1.0 and the top-N cut must keep the
     # word-for-word one (item 1 / F11)
-    scored.sort(key=lambda x: (-_rank_s(x[0], x[1]), -exact_tier.get(x[1], 0), x[1]))
-    top = scored[: limit * 2]
+    def _rank_key(r: float, pid: str) -> tuple[float, int, str]:
+        return (-r, -exact_tier.get(pid, 0), pid)
+
+    # Conflicts are read only while a survivor can still make the cut: the
+    # nudges only lower a score, so once a survivor's unnudged score is below
+    # the cut's last nudged score, it and every survivor after it stay out.
+    # Same cut as nudging every survivor - without reading every name (cold
+    # process, 600 lines: 184 ms/line nudging all vs 104 before).
+    keep = limit * 2
+    raw_s = {pid: s for s, pid in scored}
+    scored.sort(key=lambda x: _rank_key(_base_s(x[0], x[1]), x[1]))
+    ranked: list[tuple[float, str]] = []
+    for s, pid in scored:
+        if _now() >= _breath.deadline:
+            await _breath.tick()
+        b = _base_s(s, pid)
+        if len(ranked) >= keep and b < ranked[keep - 1][0]:
+            break
+        ranked.append((b * _conflict_factor(pid), pid))
+        ranked.sort(key=lambda x: _rank_key(x[0], x[1]))
+    top = [(raw_s[pid], pid) for _r, pid in ranked[:keep]]
 
     rows = (
         await session.execute(
@@ -4882,10 +5249,14 @@ async def precedent_suggestions(
             p["score"] = round(min(0.99, max(s, 0.78 + 0.20 * s)), 4)
         p["recalled"] = True
         p["exact_tier"] = exact_tier.get(pid, 0)
-        p["spec_conflicts"] = (
-            spec_conflicts(description, p["name"]) if q_specs else []
-        )
+        p["spec_conflicts"] = spec_conf[pid]
         if p["spec_conflicts"]:
+            p["score"] = round(p["score"] * _SPEC_CONFLICT_PENALTY, 4)
+        p["material_conflicts"] = mat_conf[pid]
+        if p["material_conflicts"]:
+            p["score"] = round(p["score"] * _SPEC_CONFLICT_PENALTY, 4)
+        p["work_conflicts"] = work_conf[pid]
+        if p["work_conflicts"]:
             p["score"] = round(p["score"] * _SPEC_CONFLICT_PENALTY, 4)
         p["supply_missing"] = bool(
             composite

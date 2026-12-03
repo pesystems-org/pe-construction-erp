@@ -616,9 +616,9 @@ candidate is still shown for context rather than discarded outright."""
 
 _SPEC_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # diameter: ф75 / Ф 110 / F63 (bills type the Cyrillic ф as Latin f
-    # constantly) / DN63 / d=400 / d 200 / ø200 (folds to ``o200``,
-    # so the Latin-o form only counts glued - ``o 200`` would be the
-    # Portuguese article "o" before any number).
+    # constantly) / DN63 / d=400 / d 200 / Ø ø ∅ (already folded to ф by
+    # ``_DIAMETER_GLYPHS``) / a typed Latin ``o200`` - the Latin-o form
+    # only counts glued, ``o 200`` would be the Portuguese article "o".
     ("diameter", re.compile(r"(?:\b(?:ф|f|dn|дн|od)\s*=?\s*|\b[oо])(\d+(?:[.,]\d+)?)")),
     # ``d`` alone also means "depth/thickness": ``d = 25см`` on a wall is a
     # dimension, not a pipe bore - a unit right after the number hands the
@@ -867,10 +867,21 @@ _BOUND_TO_RE = re.compile(r"\s*до\s+\d")
 _WATT_PREFIX_RE = re.compile(r"(?<!\w)(до|под|над)\s*$")
 
 
+# Diameter glyphs are the ф notation (2026-12-03). ``fold_accents`` turns Ø/ø
+# into a Latin ``o`` - read only glued, so a spaced ``Ø 110`` was size-silent -
+# and leaves ∅ (U+2205) untouched, so ``∅50`` was too: 678 awarded analyses
+# never conflicted on bore. The same three glyphs were already folded at the
+# call sites that store signatures (``hash_lane.spec_set``, ``parse_work``),
+# so folding them here changes no stored signature; ⌀ (U+2300) is not among
+# them and stays out until the re-sign lane runs for it.
+_DIAMETER_GLYPHS = str.maketrans({"∅": "ф", "Ø": "ф", "ø": "ф"})
+
+
 @lru_cache(maxsize=131072)
 def _extract_specs_frozen(text: str | None) -> tuple[tuple[str, frozenset[str]], ...]:
     if not text:
         return ()
+    text = text.translate(_DIAMETER_GLYPHS)
     norm = _DIM_RE.sub(_dim_token, fold_accents(_strip_example_spans(text)).lower())
     norm = _FUSED_MAT_RE.sub(r"\1 \2", norm)
     if not norm.strip():
@@ -1101,20 +1112,118 @@ def _spec_values_cover(covering, asked) -> bool:
     return True
 
 
+# ── Comparison reading (2026-12-03) ─────────────────────────────────────────
+#
+# ``extract_specs`` feeds the signature stored on every corpus row
+# (``hash_lane.spec_set``) and the corpus price matcher. No lane re-mints a
+# stored ``hash_lane``, so a reading change there leaves stored signatures
+# stale (measured: 8,668 rows for the readings below). These readings
+# therefore live here, where two texts are COMPARED (``spec_conflicts``, the
+# norm and analysis scorers): an inch size is a size, a bore after
+# до/под/над (or от .. до) is a bracket, ⌀ is ф, Di/ID is a bore.
+
+_COMPARE_GLYPHS = str.maketrans({"⌀": "ф"})
+_BORE_MARK = r"(?:ф|f|dn|дн|od|∅|ø)"
+_BORE_BRACKET_RE = re.compile(
+    r"(?<!\w)(до|под|над)\s*" + _BORE_MARK + r"\s*=?\s*(\d+(?:[.,]\d+)?)")
+_BORE_RANGE_RE = re.compile(
+    r"(?<!\w)от\s*" + _BORE_MARK + r"?\s*=?\s*(\d+(?:[.,]\d+)?)\s*(?:мм|mm)?\s*до\s*"
+    + _BORE_MARK + r"?\s*=?\s*(\d+(?:[.,]\d+)?)")
+_INNER_BORE_RE = re.compile(r"(?<!\w)(?:di|id)\s*=?\s*(\d{2,4}(?:[.,]\d+)?)(?![\w.,])")
+
+
+@lru_cache(maxsize=131072)
+def _comparable_specs_frozen(text: str | None) -> tuple[tuple[str, frozenset[str]], ...]:
+    if not text:
+        return ()
+    from app.modules.cost_match.bulgarian import inch_sizes
+
+    text = text.translate(_COMPARE_GLYPHS)
+    specs = extract_specs(text)
+    low = text.lower()
+    for m in _INNER_BORE_RE.finditer(low):
+        value = _spec_value(m.group(1))
+        if value is not None and _spec_numeric(value) != 0:
+            specs.setdefault("diameter", set()).add(value)
+    inches, members = inch_sizes(text, mixed_numbers=True)
+    if inches:
+        specs["inch_connection"] = inches
+    if members:
+        # The numerals of '3/4"' are the mark's, not a 3 mm bore or a 3x4 pair.
+        if specs.get("diameter"):
+            specs["diameter"] -= members
+        if specs.get("dim_pair"):
+            specs["dim_pair"] = {p for p in specs["dim_pair"]
+                                 if not {_spec_value(n) for n in p.split("x")} <= members}
+    if inches and specs.get("diameter"):
+        specs["diameter"] -= inches  # 'Ф2"' is two inches, never a 2 mm bore
+    bore = specs.get("diameter")
+    if bore:
+        bracket: dict[str, str] = {}
+        for m in _BORE_RANGE_RE.finditer(low):
+            lo, hi = _spec_value(m.group(1)), _spec_value(m.group(2))
+            if lo in bore and hi in bore:
+                bracket[lo], bracket[hi] = f">={lo}", f"<={hi}"
+        for m in _BORE_BRACKET_RE.finditer(low):
+            value = _spec_value(m.group(2))
+            if value in bore and value not in bracket:
+                bracket[value] = (">=" if m.group(1) == "над" else "<=") + value
+        for value, bound in bracket.items():
+            bore.discard(value)
+            bore.add(bound)
+    return tuple((cls, frozenset(vals)) for cls, vals in specs.items() if vals)
+
+
+def comparable_specs(text: str | None) -> dict[str, set[str]]:
+    """Declared specs of ``text`` as two texts are compared - ``extract_specs``
+    plus inch sizes, bore brackets, ⌀ and Di/ID (see above). Never stored."""
+    return {cls: set(vals) for cls, vals in _comparable_specs_frozen(text)}
+
+
+def _inch_as_bore(specs: dict[str, set[str]], other: dict[str, set[str]]) -> dict[str, set[str]]:
+    """An inch size is a nominal bore (3/4" = DN20) - compared as one only
+    against a side that states no inch size of its own, so '3/4"' meets
+    '∅20' while '3/4"/25' and 'ф25/ 3/4"' still agree on both."""
+    if not specs.get("inch_connection") or other.get("inch_connection"):
+        return specs
+    from app.modules.cost_match.bulgarian import _INCH_TO_DN
+
+    mapped = {_INCH_TO_DN[v] for v in specs["inch_connection"] if v in _INCH_TO_DN}
+    if not mapped:
+        return specs
+    out = dict(specs)
+    out["diameter"] = set(specs.get("diameter", ())) | mapped
+    return out
+
+
+def _specs_clash(cls: str, q_vals: set[str], c_vals: set[str]) -> bool:
+    if cls == "diameter":
+        q_brackets = {v for v in q_vals if v[:1] in "<>"}
+        c_brackets = {v for v in c_vals if v[:1] in "<>"}
+        if q_brackets == q_vals and c_brackets == c_vals:
+            # 'до ф100' and 'до ф150' overlap but are two price brackets:
+            # one product only when they are the same bracket.
+            return q_vals != c_vals
+    return not _spec_values_overlap(q_vals, c_vals)
+
+
 def spec_conflicts(query: str | None, candidate: str | None) -> list[str]:
     """Return the spec classes where both sides declare disjoint values.
 
     ``["diameter"]`` means the bill line and the candidate both state a
     diameter and none of the stated values agree. Empty list means either no
     spec is declared or every shared class has at least one common value.
-    Bound values (``до 30см``) overlap every point inside their range.
+    Bound values (``до 30см``) overlap every point inside their range. Read
+    with ``comparable_specs``: an inch size meets its DN, a bore inside a
+    'до ф25' bracket fits it, two different bore brackets conflict.
     """
-    q_specs = extract_specs(query)
-    c_specs = extract_specs(candidate)
+    q_specs = comparable_specs(query)
+    c_specs = comparable_specs(candidate)
+    q_specs, c_specs = _inch_as_bore(q_specs, c_specs), _inch_as_bore(c_specs, q_specs)
     return sorted(
         cls
         for cls, q_vals in q_specs.items()
-        if cls in c_specs and not _spec_values_overlap(q_vals, c_specs[cls])
+        if cls in c_specs and _specs_clash(cls, q_vals, c_specs[cls])
     )
 
 

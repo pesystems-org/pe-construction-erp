@@ -695,6 +695,58 @@ _INCH_DENOMINATORS = frozenset({'2', '4', '8', '16', '32'})
 _INCH_TO_DN = {'0.5': '15', '0.75': '20', '1': '25', '1.25': '32',
                '1.5': '40', '2': '50', '2.5': '65', '3': '80', '4': '100'}
 
+
+def inch_sizes(text: str, *, mixed_numbers: bool = False) -> tuple[set[str], set[str]]:
+    """The inch sizes ``text`` declares, and the numerals their marks consume.
+
+    Inch punctuation is semantic. Backticks and doubled apostrophes are
+    common Bulgarian workbook spellings of the inch mark. A single prime is
+    accepted only on fraction values ('1/2''', 'ф3/4'') - on a whole number
+    it means feet, not inches. The consumed numerals belong to the mark:
+    'ф1/2''' is one bore, not Ø1 plus a 1x2 pair.
+
+    ``mixed_numbers`` reads '11/2"' as 1 1/2" - bills drop the space, and no
+    pipe is eleven halves of an inch. Off for ``parse_work``: the
+    ``canonical_work`` signatures stored on the corpus were minted without
+    it, and no lane re-signs them for a reading change (2026-12-03).
+    """
+    values: set[str] = set()
+    members: set[str] = set()
+    for match in _INCHES_RE.finditer(text):
+        value = match.group(1).replace(',', '.')
+        mark = match.group(0).rstrip()
+        single_prime = (mark.endswith("'") and not mark.endswith("''")) or mark.endswith('′')
+        try:
+            if ' ' in value.strip():
+                whole, fraction = value.split()
+                numerator, denominator = fraction.split('/')
+                if not Decimal(denominator) or _number(denominator) not in _INCH_DENOMINATORS:
+                    continue
+                number = Decimal(whole) + Decimal(numerator) / Decimal(denominator)
+                members.update({_number(whole), _number(numerator), _number(denominator)})
+            elif '/' in value:
+                numerator, denominator = value.split('/')
+                if not Decimal(denominator) or _number(denominator) not in _INCH_DENOMINATORS:
+                    continue
+                if (mixed_numbers and len(numerator) >= 2
+                        and Decimal(numerator) > Decimal(denominator)
+                        and 0 < int(numerator[-1]) < int(denominator)):
+                    whole, last = numerator[:-1], numerator[-1]
+                    number = Decimal(whole) + Decimal(last) / Decimal(denominator)
+                    members.update({_number(numerator), _number(whole), _number(last),
+                                    _number(denominator)})
+                else:
+                    number = Decimal(numerator) / Decimal(denominator)
+                    members.update({_number(numerator), _number(denominator)})
+            else:
+                if single_prime:
+                    continue
+                number = Decimal(value)
+        except (InvalidOperation, ValueError):
+            continue
+        values.add(format(number.normalize(), 'f'))
+    return values, members
+
 # Families billed by nominal bore: on these objects a leftover numeral in
 # the standard DN/OD band IS the diameter ("фланец глух 80" == "фланец ф80",
 # "клапан PVC 90" == "клапан ф90") - marked notations (ф/Ø/DN/PN/inch) are
@@ -1242,32 +1294,9 @@ def parse_work(text: str) -> WorkIdentity:
     # common Bulgarian workbook spellings of the inch mark. A single prime
     # is accepted only on fraction values ('1/2''', 'ф3/4'') - on a whole
     # number it means feet, not inches.
-    inch_members = set()
-    for match in _INCHES_RE.finditer(text):
-        value = match.group(1).replace(',', '.')
-        mark = match.group(0).rstrip()
-        single_prime = (mark.endswith("'") and not mark.endswith("''")) or mark.endswith('′')
-        try:
-            if ' ' in value.strip():
-                whole, fraction = value.split()
-                numerator, denominator = fraction.split('/')
-                if not Decimal(denominator) or _number(denominator) not in _INCH_DENOMINATORS:
-                    continue
-                number = Decimal(whole) + Decimal(numerator) / Decimal(denominator)
-                inch_members.update({_number(whole), _number(numerator), _number(denominator)})
-            elif '/' in value:
-                numerator, denominator = value.split('/')
-                if not Decimal(denominator) or _number(denominator) not in _INCH_DENOMINATORS:
-                    continue
-                number = Decimal(numerator) / Decimal(denominator)
-                inch_members.update({_number(numerator), _number(denominator)})
-            else:
-                if single_prime:
-                    continue
-                number = Decimal(value)
-        except (InvalidOperation, ValueError):
-            continue
-        specs.setdefault('inch_connection', set()).add(format(number.normalize(), 'f'))
+    inch_values, inch_members = inch_sizes(text)
+    if inch_values:
+        specs.setdefault('inch_connection', set()).update(inch_values)
     if inch_members:
         # Fraction members belong to the inch mark - they never denote a
         # second bore or a dimension pair: 'ф1/2''' is one bore, not Ø1

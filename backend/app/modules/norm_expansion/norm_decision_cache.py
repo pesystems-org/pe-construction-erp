@@ -180,7 +180,13 @@ def decision_key(
 # mech-v1 (2026-12-03): the analyses search starts from the line's own words,
 # and a machine-carrying candidate wins over a machine-less one when the
 # line's work needs a machine.
-DECISION_LOGIC = "mech-v1"
+# conflict-v2 (2026-12-03): analyses are nudged for size and material conflicts
+# before the top-N cut, Ø/∅ read as a bore, and a size-conflicted analysis is
+# never auto-applied.
+# identity-v3 (2026-12-03): inch sizes / bore brackets / ⌀ / Di read where texts
+# are compared, and a norm or analysis naming another work or object than the
+# line (``work_conflicts``) is never auto-applied.
+DECISION_LOGIC = "identity-v3"
 
 
 async def lookup(

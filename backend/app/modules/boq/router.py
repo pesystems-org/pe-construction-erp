@@ -11835,7 +11835,9 @@ async def auto_apply_norm_analysis(
     the norm library, oe_norm_precedent and oe_costs_item stay untouched.
 
     Selection is strict: a complete precedent анализ scoring >= min_score
-    wins; else the best unit-compatible УСН norm >= min_score. Compound
+    wins; else the best unit-compatible УСН norm >= min_score - neither one
+    ever with a size conflict against the line, nor naming another work or
+    object than the line (``work_conflicts``, 2026-12-03). Compound
     (multi-element) lines, доставка-declaring lines and anything below the
     threshold stay in the operator's review queue - the batch never
     guesses.
@@ -12040,12 +12042,16 @@ async def _auto_apply_chunk(
                                 lane_session, desc, unit, context=section_context, limit=5
                             )
                         )
+                        # Never a norm that names another work or object (2026-12-03):
+                        # 'ПЕРВАЗИ ДЪРВЕНИ' for 'демонтаж первази', 'ГЪРНЕ НА СПИРАТЕЛЕН
+                        # КРАН' for a valve - it stays in the drawer for the operator.
                         best_norm = _prefer_machinery(
                             [
                                 c
                                 for c in cands
                                 if c.get("unit_compatible")
                                 and not c.get("spec_conflicts")
+                                and not c.get("work_conflicts")
                                 and float(c.get("score") or 0) >= max(data.min_score, 0.72)
                             ],
                             demand,
@@ -12062,12 +12068,18 @@ async def _auto_apply_chunk(
                             precs = await gaudi_analysis.precedent_suggestions(
                                 lane_session, desc, unit, context=section_context, limit=5
                             )
+                        # A size-conflicted analysis, or one naming another work or
+                        # object, is never auto-applied - the same gates the norm
+                        # pick above has (2026-12-03); it stays in the drawer for
+                        # the operator.
                         best_prec = _prefer_machinery(
                             [
                                 p
                                 for p in precs
                                 if p.get("recipe_complete")
                                 and p.get("unit_compatible")
+                                and not p.get("spec_conflicts")
+                                and not p.get("work_conflicts")
                                 and float(p.get("score") or 0) >= data.min_score
                             ],
                             demand,
@@ -12105,11 +12117,17 @@ async def _auto_apply_chunk(
                             "supply_skipped": True,
                         }
                     else:
+                        # Last resort before the in-house analysis - still never
+                        # a size-conflicted norm (operator, 2026-12-03): 'ф 20'
+                        # must not land on 'ТОПЛОИЗОЛАЦИЯ Ø110' - nor one naming
+                        # another work or object.
                         best_norm = _prefer_machinery(
                             [
                                 c
                                 for c in cands
                                 if c.get("unit_compatible")
+                                and not c.get("spec_conflicts")
+                                and not c.get("work_conflicts")
                                 and float(c.get("score") or 0) >= data.min_score
                             ],
                             demand,

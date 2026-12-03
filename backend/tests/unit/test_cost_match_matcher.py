@@ -409,6 +409,63 @@ class TestSpecConflicts:
         assert extract_specs("Настилка 10 cm") == extract_specs("Замазка 0,10 м")
         assert spec_conflicts("Настилка 10 cm", "Замазка 0,10 м") == []
 
+    def test_every_diameter_glyph_reads_as_a_diameter(self) -> None:
+        # 2026-12-03: the shared extractor folded Ø to Latin "o" and never
+        # folded ∅ (U+2205), so a spaced "Ø 110" and every "∅50" read as
+        # size-silent - 678 awarded analyses never conflicted on bore and
+        # "PVC ф 25" was priced as "PVC тръби Ø 110".
+        for text in ("PVC тръби Ø 110", "PVC тръби Ø110", "тръби ø 110 мм",
+                     "СПИРАТЕЛНИ КРАНОВЕ ∅110", "тапа ∅ 110", "Тръба ф 110"):
+            assert extract_specs(text)["diameter"] == {"110"}, text
+        assert extract_specs("Тройник ∅110/∅63 PN10")["diameter"] == {"110", "63"}
+        assert spec_conflicts("PVC ф 25 с фасонни части", "PVC тръби Ø 110") == ["diameter"]
+        assert spec_conflicts("Тръба ф 50", "СПИРАТЕЛНИ КРАНОВЕ ∅50") == []
+
+    def test_inch_sizes_compare_as_sizes(self) -> None:
+        # 2026-12-03: 'ф 3/4"' read as a 3 mm bore plus a 3x4 pair, so a
+        # 3/4" valve conflicted with '∅20' (its own DN) and agreed with 1".
+        from app.modules.cost_match.matcher import comparable_specs
+
+        three_q = comparable_specs('спирателни кранове ф 3/4"')
+        assert three_q["inch_connection"] == {"0.75"} and "diameter" not in three_q
+        assert "dim_pair" not in three_q
+        # bills write 1 1/2" as 11/2" - never eleven halves
+        assert comparable_specs('тротоарен ск 11/2"')["inch_connection"] == {"1.5"}
+        assert spec_conflicts('спирателни кранове ф 3/4"', "СПИРАТЕЛНИ КРАНОВЕ ∅20") == []
+        assert spec_conflicts('спирателни кранове ф 3/4"', "СК DN25") == ["diameter"]
+        assert spec_conflicts('спирателни кранове ф 3/4"', 'СК 1" с изпразнител') == ["inch_connection"]
+        assert spec_conflicts("преход от ф 3/4''/25", 'РР преход ф25/ 3/4"') == []
+        assert spec_conflicts('Обратна клапа 11/4"', 'Обратна клапа 1 1/4"') == []
+
+    def test_a_bore_ceiling_is_a_bracket(self) -> None:
+        from app.modules.cost_match.matcher import comparable_specs
+
+        assert comparable_specs("Топлоизолация по тръби до ф25")["diameter"] == {"<=25"}
+        assert spec_conflicts("ТОПЛОИЗОЛАЦИЯ НА ТРЪБИ ф 20", "Топлоизолация по тръби до ф25") == []
+        assert spec_conflicts("ТОПЛОИЗОЛАЦИЯ НА ТРЪБИ ф 63", "Топлоизолация по тръби до ф25") == ["diameter"]
+        assert spec_conflicts("Тръби от ф20 до ф40", "тръба ф32") == []
+        assert spec_conflicts("Тръби от ф20 до ф40", "тръба ф63") == ["diameter"]
+        # two brackets are one product only when they are the same bracket
+        assert spec_conflicts("изпитване тръбопроводи до ф100", "ИЗПИТВАНЕ ДО Ф150") == ["diameter"]
+        assert spec_conflicts("изпитване тръбопроводи до ф100", "ИЗПИТВАНЕ ТРЪБОПРОВОДИ ДО ф100") == []
+
+    def test_diameter_sign_and_inner_bore_read_as_a_bore(self) -> None:
+        from app.modules.cost_match.matcher import comparable_specs
+
+        assert comparable_specs("тапа ⌀100")["diameter"] == {"100"}
+        assert comparable_specs("топлоизолация за тръбите Di40")["diameter"] == {"40"}
+        assert comparable_specs("гофрирани тръби DN ID300 SN8")["diameter"] == {"300"}
+        assert spec_conflicts("тапа ⌀100", "Тапа DN 50") == ["diameter"]
+
+    def test_the_stored_identity_reading_does_not_move(self) -> None:
+        # ``extract_specs`` feeds the signature stored on 293k corpus rows
+        # (``hash_lane.spec_set``) and the corpus price matcher. No lane
+        # re-mints ``hash_lane``, so the comparison readings above stay out
+        # of it: moving them in would leave 8,668 stored signatures stale.
+        assert extract_specs('спирателни кранове ф 3/4"') == {"diameter": {"3"}, "dim_pair": {"3x4"}}
+        assert extract_specs("Топлоизолация по тръби до ф25") == {"diameter": {"25"}}
+        assert extract_specs("тапа ⌀100") == {}
+
     def test_disjoint_declared_values_conflict(self) -> None:
         assert spec_conflicts("Тръба Ф75 PN10", "Тръба Ф110 PN10") == ["diameter"]
         assert spec_conflicts("Настилка 10 cm", "Замазка 15 cm") == ["dim_len"]
