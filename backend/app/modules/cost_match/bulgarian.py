@@ -550,6 +550,10 @@ class WorkIdentity:
     locations: frozenset[str]
     bundled_ops: frozenset[str] = frozenset()
     object_locations: frozenset[str] = frozenset()
+    # Which THING of the family the line names (``work_definitions_bg.json`` "kinds"); empty = the genus.
+    kinds: frozenset[str] = frozenset()
+    # The words the family's patterns matched - how the line itself names the object.
+    name: frozenset[str] = frozenset()
 
 
 def _number(value: str) -> str:
@@ -886,14 +890,37 @@ _BOILERPLATE_WHOLE_RES = (
 )
 
 
+# A bracketed inclusion clause in the MIDDLE of a line ("Доставка и монтаж (включително
+# крепежни елементи) на ТАВАН ...") is still an inclusion: the object comes after it. Read where
+# it stands, the tail marker cut the line before its own object and the line signed no family.
+_MID_INCLUSION_PAREN_RE = re.compile(r"\(\s*(?:вкл\.?|включително|включва\w*)[^()]*\)", re.I)
+_WORD_AFTER_RE = re.compile(r"[^\W\d_]{3,}")
+# Room and drawing-position references say WHERE in the building the item goes ("пом.4-03/ 04;
+# 5-06/ 08/ 09", "(поз. 4)"), never what the work is - and their digits read as dimension pairs.
+_ROOM_REF_RE = re.compile(
+    r"[,;]?\s*\bпом(?:ещени[ея])?\.?\s*\d+\s*-\s*\d+(?:\s*/\s*\d+)*"
+    r"(?:\s*;\s*\d+\s*-\s*\d+(?:\s*/\s*\d+)*)*", re.I)
+_POSITION_REF_RE = re.compile(r"\(\s*поз\.?\s*\d+\s*\)", re.I)
+
+
 def strip_boilerplate(text: str) -> str:
     """Remove tender-outline boilerplate from a description."""
     if not text:
         return text
+    from app.modules.cost_match.matcher import split_glued_words
+
+    text = split_glued_words(text)
     for pat in _BOILERPLATE_HEAD_RES:
         text = pat.sub("", text)
     for pat in _BOILERPLATE_TAIL_RES:
         text = pat.sub("", text)
+    text = _ROOM_REF_RE.sub(" ", text)
+    text = _POSITION_REF_RE.sub(" ", text)
+    mid = _MID_INCLUSION_PAREN_RE.search(text)
+    if mid is not None:
+        rest = text[mid.end():]
+        if _WORD_AFTER_RE.search(rest.split("(", 1)[0]):
+            text = f"{text[:mid.start()]} {rest.strip()} {mid.group(0)}"
     return text.strip()
 
 
@@ -921,6 +948,18 @@ _PROCESS_NOUN_RE = re.compile(r"(?:ване|яне|ане|ене)$", re.I)
 _ALT_METHOD_PAREN_RE = re.compile(r"\([^()]*\bили\b[^()]*\)")
 
 
+_OBJECT_RX = dict(_OBJECT_RES)
+_NAME_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+_NAME_FUNCTION_WORDS = frozenset(["на", "за", "от", "по", "със", "при", "под", "над", "или", "до", "без", "към", "във"])
+
+
+# Standard conductor cross-sections, mm2 - what the second number of "3x2.5" may be in a cable line.
+_CABLE_SECTIONS = frozenset({
+    '0.14', '0.22', '0.25', '0.34', '0.5', '0.75', '1', '1.5', '2.5', '4', '6', '10', '16', '25', '35',
+    '50', '70', '95', '120', '150', '185', '240', '300', '400', '500', '630', '800', '1000',
+})
+
+
 @lru_cache(maxsize=131072)
 def parse_work(text: str) -> WorkIdentity:
     from app.modules.cost_match.matcher import (
@@ -930,7 +969,11 @@ def parse_work(text: str) -> WorkIdentity:
         canonical_tokens,
         extract_specs,
     )
-    from app.modules.cost_match.work_catalog import compiled_context_op_patterns
+    from app.modules.cost_match.work_catalog import (
+        compiled_context_op_patterns,
+        definitions,
+        kinds_named,
+    )
 
     text = strip_boilerplate(_strip_example_spans(text))
     norm = _normalized_parse_text(text)
@@ -959,6 +1002,20 @@ def parse_work(text: str) -> WorkIdentity:
         for i, (value, pattern) in enumerate(_OBJECT_RES)
         if (m := pattern.search(main))
     ]
+    # A noun a place preposition governs says WHERE the work goes, not what it prices: in "монтаж под
+    # мивка на сифон" the sink is the place and the siphon - the noun "на" introduces - is the object.
+    # Only that shape yields - a placing verb, the place, then "на" + the object. A later word still
+    # inside the place phrase ("под дъно басейн и компенсаторно") names nothing, "върху фундаментите на
+    # трансформаторите" is a genitive of the place, and a place noun that is the line's only object
+    # keeps its slot.
+    if entities and _PLACED_WORK_RE.search(main[max(0, min(entities)[1] - 44):min(entities)[1]]):
+        place_end = min(entities)[5][1]
+        link = _OBJECT_LINK_RE.match(main[place_end:])
+        if link:
+            # the object is the first thing named after that "на" - however many adjectives lead it
+            named = [e for e in entities if e[1] >= place_end + link.end()]
+            if named:
+                entities = named
     exclusions = list(_EXCLUDE.finditer(norm))
     positive = norm
     for match in reversed(exclusions):
@@ -1287,6 +1344,19 @@ def parse_work(text: str) -> WorkIdentity:
         fractions = {f for f in fractions if f} - {''}
         if fractions and fractions <= set(brick):
             specs.pop('dim_pair')
+    if obj in {'cable', 'overhead_line'} and specs.get('dim_pair') and not specs.get('section'):
+        # "NYY 3x1.0", "СВТ 4х16": a bare pair in a cable line is cores x section. Read as a size pair
+        # it conflicted with nothing, and cables of every section voted the line's price.
+        sections = set()
+        for pair in list(specs['dim_pair']):
+            cores, _, section = pair.partition('x')
+            if cores.isdigit() and 1 <= int(cores) <= 61 and section in _CABLE_SECTIONS:
+                sections.add(section)
+                specs['dim_pair'].discard(pair)
+        if sections:
+            specs['section'] = sections
+            if not specs['dim_pair']:
+                del specs['dim_pair']
     for name, values in canonical_values:
         if name != 'diameter':
             specs.setdefault(f'cable_{name}', set()).update(values)
@@ -1402,10 +1472,41 @@ def parse_work(text: str) -> WorkIdentity:
                  if pattern.search(loc_main)}
     object_locations = {value for value, pattern in _OBJECT_LOCATION_RES
                         if pattern.search(loc_main)}
+    kinds = kinds_named(obj or '', main)
+    # The words that NAME the object: everything the family's own patterns match in the head clause
+    # ("настилка от тактилни плочи" names настилка AND тактилни плочи), material and function words
+    # left out. Where the dictionary knows no kind, these words are the only proof of which thing it is.
+    name: frozenset[str] = frozenset()
+    name_rx = _OBJECT_RX.get(obj or '')
+    if name_rx is not None:
+        hits = [(m.start() + len(m.group(0)) - len(m.group(0).lstrip()), m.group(0)) for m in name_rx.finditer(main)]
+        # the FIRST family word is the line's head: when it stands behind another thing ("подложка за
+        # кабел ... за един кабел") the line is named by what its object is for, whatever follows
+        direct = ([text for start, text in hits if not _for_another_thing(main, start)]
+                  if hits and not _for_another_thing(main, hits[0][0]) else [])
+        named = " ".join(direct or [text for _start, text in hits])
+        for _value, pattern in _MATERIAL_RES:
+            named = pattern.sub(" ", named)
+        # where the object sits ("покривен", "подов") is its own signature field with its own gate stage
+        for _value, pattern in _OBJECT_LOCATION_RES:
+            named = pattern.sub(" ", named)
+        name = frozenset(w for w in _NAME_WORD_RE.findall(named) if w not in _NAME_FUNCTION_WORDS)
+        if hits and not direct:
+            # every family word of the line stands in a purpose phrase behind ANOTHER thing ("стойка
+            # за стълб", "уплътнител за шахта"): the line names what its object is FOR. The marker
+            # keeps such a line among its like and away from the thing itself.
+            name |= {PURPOSE_MARK}
+            # ... and the thing itself is named by its own words, kept apart by THING_MARK: a seal
+            # for a manhole is not a ring for a manhole
+            name |= {THING_MARK + w for w in _thing_words(main, hits[0][0])}
+    if obj and not kinds and not name and definitions()[obj].default_kind:
+        # the family took the row with no naming word at all ("HDPE Ø40" is a pipe by its material
+        # and bore): it is the family's plain thing
+        kinds = frozenset({definitions()[obj].default_kind})
     return WorkIdentity(obj, frozenset(operations), scope, frozenset(materials),
                         tuple(sorted((k, frozenset(v)) for k, v in specs.items())), frozenset(tail),
                         frozenset(excluded), frozenset(locations), bundled_ops,
-                        frozenset(object_locations))
+                        frozenset(object_locations), kinds, name)
 
 
 def _free_numerals(text: str, obj: str | None) -> frozenset[str]:
@@ -1418,6 +1519,109 @@ def _free_numerals(text: str, obj: str | None) -> frozenset[str]:
                      for n in re.findall(r'\d+(?:[.,]\d+)?', remainder))
 
 
+# Place prepositions directly before an object noun: "под мивка", "в шахта", "над окачен таван".
+_PLACE_PREP_RE = re.compile(r"\b(?:под|над|върху|зад|пред|около|между|в(?:ъв)?)\s+(?:[^\W\d_]+\s+)?$", re.I)
+# ... then, within the same clause (no punctuation), the "на" that introduces the object.
+# (a size may stand between the place and that "на": "изтегляне в тръба ø100mm на кабел")
+_OBJECT_LINK_RE = re.compile(r"\s*(?:[^\s,;()]+\s+){0,5}?на\s+", re.I)
+# A family word inside a purpose phrase says what the thing is FOR, it does not name the thing:
+# "ЕРВ за управление", "стойки за пътни знаци", "лепило за плочки".
+_PURPOSE_BEFORE_RE = re.compile(
+    r"\b(?:за|към|в|във|над|под|върху|зад|пред|около|между)\s+(?:[^\W\d_]+(?:-[^\W\d_]+)*\s+){0,3}$", re.I)
+PURPOSE_MARK = "за"
+# words before the preposition that name no other THING: the work itself, the generic "материал", a
+# tested property, a count
+_HEAD_NOISE_WORDS = frozenset([
+    "доставка", "доставяне", "доставки", "материал", "материали", "материала", "материалите", "смес",
+    "смеси", "изпитание", "изпитания", "изпитване", "проба", "проби", "водоплътност", "якост",
+    "плътност", "херметичност", "проходимост", "бр", "броя", "вкл",
+])
+_HEAD_TOKEN_RE = re.compile(r"§|[^\W\d_]{2,}")
+
+
+def _for_another_thing(main: str, start: int) -> bool:
+    """True when the family word at ``start`` sits in a purpose or place phrase ("за ...", "в ...",
+    "над ...") behind ANOTHER thing: the word right before the preposition decides. "стойка за
+    стълб", "уплътнител за шахта", "табелки за врати", "брояч в контролна кутия", "козирка над врата"
+    name a bracket, a seal, a label, a counter, a canopy. An operation or a material there names no
+    other thing - in "полагане на пясък за подложка", "скален материал за тротоари", "монтаж в шахта
+    на кран" the family word IS the object."""
+    lo = max(0, start - 64)
+    m = _PURPOSE_BEFORE_RE.search(main[lo:start])
+    if not m:
+        return False
+    tail = main[:lo + m.start()][-56:]
+    for _value, pattern in _OP_RES:
+        tail = pattern.sub(" § ", tail)
+    for _value, pattern in _MATERIAL_RES:
+        tail = pattern.sub(" § ", tail)
+    words = [w for w in _HEAD_TOKEN_RE.findall(tail) if w not in _NAME_FUNCTION_WORDS]
+    return bool(words) and words[-1] != "§" and words[-1] not in _HEAD_NOISE_WORDS
+_THING_TOKEN_RE = re.compile(r"§|¤|[^\W\d_]+(?:-[^\W\d_]+)*|\d+|[^\w\s]")
+_THING_STOP_WORDS = _NAME_FUNCTION_WORDS | frozenset(["върху", "между", "около", "пред", "зад", "след", "чрез"])
+# nouns that state a property of what stands before them, never a thing: "трошен камък фракция 0/40",
+# "скален материал с подбрана зърнометрия"
+_THING_PROPERTY_WORDS = _HEAD_NOISE_WORDS | frozenset([
+    "фракция", "фракции", "зърнометрия", "дебелина", "размер", "размери", "клас", "тип", "вид", "марка",
+    "диаметър", "дължина", "височина", "ширина", "цвят", "комплект", "компл",
+])
+_THING_TRANSPARENT = frozenset('/()"\'«»„“”')
+_THING_MAX_WORDS = 5
+# Marks a naming word as the name of the THING a purpose-marked line is about ("§уплътнител" in
+# "уплътнител за шахта"), apart from the words that name the object it is for ("шахта").
+THING_MARK = "§"
+
+
+def _thing_words(main: str, start: int) -> frozenset[str]:
+    """The words that name the OTHER thing when the family word at ``start`` is what that thing is FOR:
+    "уплътнител" in "доставка и монтаж на уплътнител за шахта", "пръстен" in "бетонен пръстен за шахта",
+    "единична рамка" in "единична рамка за шахта" - every plain word between the line's leading
+    operations and the purpose preposition. Empty when that stretch names no thing: its head noun phrase
+    ends in a material or in a property word ("трошен камък ... за основа", "скален материал с
+    несортирана зърнометрия за тротоари" - a material laid FOR the object is the object's own layer),
+    it holds more than five words, or nothing stands there.
+
+    Measured before it was written this way (2026-12-04, two bill sets): "the last word before the
+    preposition" ("25 СМ под", "ХРОМ за", "ЗЪРНОМЕТРИЯ ЗА") refused 108 votes, nearly all of them the
+    same work; "the first noun phrase only" still refused "/съществуваща/ поцинкована стойка" and
+    "Консуматив - Стойка" against "стойка"."""
+    lo = max(0, start - 64)
+    m = _PURPOSE_BEFORE_RE.search(main[lo:start])
+    if not m:
+        return frozenset()
+    seg = main[:lo + m.start()]
+    for _value, pattern in _OP_RES:
+        seg = pattern.sub(" § ", seg)
+    for _value, pattern in _MATERIAL_RES:
+        seg = pattern.sub(" ¤ ", seg)
+    toks = [t for t in _THING_TOKEN_RE.findall(seg) if t not in _THING_TRANSPARENT]
+
+    def is_word(t: str) -> bool:
+        return t[0].isalpha() and len(t) > 1 and t not in _THING_STOP_WORDS
+
+    i = 0
+    # the lead: operations, "доставка", "и", "на", numbering and punctuation
+    while i < len(toks) and toks[i] != "¤" and (not is_word(toks[i]) or toks[i] in _HEAD_NOISE_WORDS):
+        i += 1
+    head_end = i
+    while head_end < len(toks) and (toks[head_end] == "¤" or is_word(toks[head_end])):
+        head_end += 1
+    if head_end == i or toks[head_end - 1] == "¤" or toks[head_end - 1] in _THING_PROPERTY_WORDS:
+        return frozenset()
+    words: set[str] = set()
+    for t in toks[i:]:
+        if t == "¤" or not is_word(t) or t in _THING_PROPERTY_WORDS:
+            continue
+        words.update(_NAME_WORD_RE.findall(t) if "-" in t else [t])
+    words -= _THING_PROPERTY_WORDS
+    if not words or len(words) > _THING_MAX_WORDS:
+        return frozenset()
+    return frozenset(words)
+
+
+_PLACED_WORK_RE = re.compile(
+    r"\b(?:монтаж\w*|полаган\w*|изтеглян\w*|вкопаван\w*|поставян\w*|вграждан\w*)\s+"
+    r"(?:под|над|върху|зад|пред|около|между|в(?:ъв)?)\s+(?:[^\W\d_]+\s+)?$", re.I)
 _TARGET_PREP_RE = re.compile(
     r"\b(?:за|под|над|по|при|към|около|върху|пред|зад|между|след|до|от|с|със|в|във)\s+(?:[^\W\d_]+\s+){0,2}$",
     re.I,
@@ -1453,6 +1657,10 @@ def compare_work(query: str, candidate: str) -> tuple[list[str], list[str]]:
             missing.append('work_object_unknown')
         else:
             conflicts.append(f'work_object_conflict:{q.object}:{c.object}')
+    elif q.object and q.kinds and c.kinds and q.kinds.isdisjoint(c.kinds):
+        # One family, different things: a plug is not a flange, a floodlight not a street luminaire.
+        conflicts.append(f"work_object_conflict:{q.object}.{'+'.join(sorted(q.kinds))}"
+                         f":{c.object}.{'+'.join(sorted(c.kinds))}")
     elif not q.object or not c.object:
         if q.object or c.object or _free_numerals(query, q.object) != _free_numerals(candidate, c.object):
             # One side names an object the other cannot confirm, or both are

@@ -58,7 +58,10 @@ Endpoints:
 """
 
 import asyncio
+import contextvars
+import copy
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -67,7 +70,7 @@ import re
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -194,6 +197,7 @@ from app.modules.boq.schemas import (
     NormAnalysisApplyRequest,
     NormRecipeApplyRequest,
     NormAutoApplyRequest,
+    NormAutoJobResolveRequest,
     NormCreateRequest,
     NormDraftEditRequest,
     NormParamsUpdate,
@@ -10548,6 +10552,11 @@ async def search_position_norms(
     return {"results": results, "precedents": precedents}
 
 
+_AUTO_APPLY_BOQ_CTX: contextvars.ContextVar[tuple[uuid.UUID, dict[str, Any]] | None] = (
+    contextvars.ContextVar("_auto_apply_boq_ctx", default=None)
+)
+
+
 @router.post(
     "/positions/{position_id}/norm-analysis/apply",
     summary="Write a derived УСН resource split onto a position",
@@ -10585,7 +10594,12 @@ async def apply_position_norm_analysis(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=translate("errors.position_not_found", locale=get_locale()),
         )
-    await _verify_boq_owner(session, existing.boq_id, user_id, payload)
+    ctx_boq = _AUTO_APPLY_BOQ_CTX.get()
+    if ctx_boq is not None and existing.boq_id == ctx_boq[0]:
+        boq_meta_prefetched: dict[str, Any] | None = ctx_boq[1]
+    else:
+        await _verify_boq_owner(session, existing.boq_id, user_id, payload)
+        boq_meta_prefetched = None
 
     # Приведени анализни цени — double gate: the request alone is never
     # enough, the operator's explicit confirmation flag must ride with it.
@@ -10723,12 +10737,15 @@ async def apply_position_norm_analysis(
     # The bill's Показатели reach apply exactly as they do preview: the
     # flat часова ставка prices unresolved labor rows so a full-allocation
     # apply doesn't 422 on labor the project rate already covers.
-    boq_meta = (
-        await session.execute(
-            _sql("SELECT metadata FROM oe_boq_boq WHERE id = :b"),
-            {"b": str(existing.boq_id)},
-        )
-    ).scalar() or {}
+    if boq_meta_prefetched is not None:
+        boq_meta = boq_meta_prefetched
+    else:
+        boq_meta = (
+            await session.execute(
+                _sql("SELECT metadata FROM oe_boq_boq WHERE id = :b"),
+                {"b": str(existing.boq_id)},
+            )
+        ).scalar() or {}
     sec_params, _sec_declared = gaudi_analysis.sec_params_for_sheet(
         boq_meta, existing.metadata_
     )
@@ -10976,14 +10993,8 @@ async def apply_position_norm_analysis(
 
     if unpriced_comps and data.scale_to_position_rate:
         kcc_target = _decimal_param(existing.unit_rate) or Decimal("0")
-        boq_row_meta = (
-            await session.execute(
-                _sql("SELECT metadata FROM oe_boq_boq WHERE id = :id"),
-                {"id": str(existing.boq_id)},
-            )
-        ).scalar() or {}
         sec_p_rem, _ = gaudi_analysis.sec_params_for_sheet(
-            boq_row_meta, dict(existing.metadata_ or {})
+            boq_meta, dict(existing.metadata_ or {})
         )
         profit_pct_rem = _decimal_param((sec_p_rem or {}).get("profit_pct")) or Decimal("0")
         target_self_cost = kcc_target / (Decimal("1") + profit_pct_rem / Decimal("100"))
@@ -11859,6 +11870,115 @@ async def auto_apply_norm_analysis(
         return await _auto_apply_chunk(boq_id, data, user_id, payload, session, service)
 
 
+def _is_pos_normed(md: dict[str, Any]) -> bool:
+    if md.get("norm_jifwr"):
+        return True
+    na = md.get("norm_analysis") or {}
+    if na.get("precedent") or na.get("jifwr"):
+        return True
+    res = md.get("resources")
+    return isinstance(res, list) and any(
+        isinstance(r, dict)
+        and r.get("source") in ("gaudi_norm", "precedent_recipe", "company_analysis")
+        for r in res
+    )
+
+
+def _auto_norm_pos_fingerprint(desc: str | None, unit: str | None, unit_rate: Any) -> str:
+    rate_dec = _decimal_param(unit_rate) or Decimal("0")
+    raw = f"{(desc or '').strip()}|{(unit or '').strip()}|{rate_dec}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+async def _load_auto_norm_checkpoint(session: Any, boq_id: uuid.UUID) -> dict[str, Any] | None:
+    from sqlalchemy import text as _sql
+
+    try:
+        raw = (
+            await session.execute(
+                _sql("SELECT metadata FROM oe_boq_boq WHERE id = :b"),
+                {"b": str(boq_id)},
+            )
+        ).scalar()
+    except Exception:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    cp = raw.get("auto_norm_checkpoint")
+    return dict(cp) if isinstance(cp, dict) else None
+
+
+async def _save_auto_norm_checkpoint(
+    session: Any, boq_id: uuid.UUID, checkpoint: dict[str, Any] | None
+) -> None:
+    from sqlalchemy import text as _sql
+
+    try:
+        raw = (
+            await session.execute(
+                _sql("SELECT metadata FROM oe_boq_boq WHERE id = :b"),
+                {"b": str(boq_id)},
+            )
+        ).scalar()
+    except Exception:
+        return
+    if isinstance(raw, str):
+        try:
+            md = json.loads(raw)
+        except Exception:
+            md = {}
+    elif isinstance(raw, dict):
+        md = dict(raw)
+    else:
+        md = {}
+    if checkpoint is None:
+        md.pop("auto_norm_checkpoint", None)
+    else:
+        md["auto_norm_checkpoint"] = checkpoint
+    try:
+        await session.execute(
+            _sql("UPDATE oe_boq_boq SET metadata = CAST(:md AS jsonb) WHERE id = :b"),
+            {"md": json.dumps(md, ensure_ascii=False), "b": str(boq_id)},
+        )
+    except Exception:
+        # SQLite unit-test fallback where CAST(... AS jsonb) does not exist
+        try:
+            await session.execute(
+                _sql("UPDATE oe_boq_boq SET metadata = :md WHERE id = :b"),
+                {"md": json.dumps(md, ensure_ascii=False), "b": str(boq_id)},
+            )
+        except Exception:
+            logger.debug("could not persist auto_norm_checkpoint on boq %s", boq_id, exc_info=True)
+
+
+async def _restore_positions_metadata(
+    session: Any, prior_metadata: dict[str, dict[str, Any]]
+) -> int:
+    """Restore pre-run metadata JSON on positions touched by a cancelled Авто-нормирай job."""
+    from sqlalchemy import text as _sql
+
+    restored = 0
+    for pos_id, md in prior_metadata.items():
+        payload_json = json.dumps(md or {}, ensure_ascii=False)
+        try:
+            await session.execute(
+                _sql("UPDATE oe_boq_position SET metadata = CAST(:md AS jsonb) WHERE id = :id"),
+                {"md": payload_json, "id": str(pos_id)},
+            )
+        except Exception:
+            await session.execute(
+                _sql("UPDATE oe_boq_position SET metadata = :md WHERE id = :id"),
+                {"md": payload_json, "id": str(pos_id)},
+            )
+        restored += 1
+    return restored
+
+
 async def _auto_apply_chunk(
     boq_id: uuid.UUID,
     data: NormAutoApplyRequest,
@@ -11866,37 +11986,32 @@ async def _auto_apply_chunk(
     payload: Any,
     session: Any,
     service: BOQService,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    on_line_done: Callable[[str, dict[str, Any], bool, Any], None] | None = None,
+    prior_metadata_out: dict[str, dict[str, Any]] | None = None,
+    preloaded_positions: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """One chunk of Авто-нормирай (up to ``data.limit`` un-normed lines). The caller has checked
     ``confirm``, the bill owner and holds the bill's bulk lock."""
     from app.modules.norm_expansion import gaudi_analysis
     from sqlalchemy import text as _sql
 
-    positions = (
-        await session.execute(
-            _sql(
-                "SELECT id, parent_id, ordinal, description, unit, unit_rate, "
-                "quantity, metadata FROM oe_boq_position "
-                "WHERE boq_id = :b ORDER BY sort_order, id"
-            ),
-            {"b": str(boq_id)},
-        )
-    ).mappings().all()
+    if preloaded_positions is not None:
+        positions = preloaded_positions
+    else:
+        positions = (
+            await session.execute(
+                _sql(
+                    "SELECT id, parent_id, ordinal, description, unit, unit_rate, "
+                    "quantity, metadata FROM oe_boq_position "
+                    "WHERE boq_id = :b ORDER BY sort_order, id"
+                ),
+                {"b": str(boq_id)},
+            )
+        ).mappings().all()
     by_id = {str(p["id"]): p for p in positions}
     child_ids = {str(p["parent_id"]) for p in positions if p["parent_id"]}
-
-    def _is_normed(md: dict[str, Any]) -> bool:
-        if md.get("norm_jifwr"):
-            return True
-        na = md.get("norm_analysis") or {}
-        if na.get("precedent") or na.get("jifwr"):
-            return True
-        res = md.get("resources")
-        return isinstance(res, list) and any(
-            isinstance(r, dict)
-            and r.get("source") in ("gaudi_norm", "precedent_recipe")
-            for r in res
-        )
 
     # Candidates: leaf lines with a description that carry no norm yet,
     # minus the ids earlier chunks of this run already decided.
@@ -11910,7 +12025,7 @@ async def _auto_apply_chunk(
         and (p["description"] or "").strip()
     ]
     queue = [
-        p for p in leaf_positions if not _is_normed(dict(p["metadata"] or {}))
+        p for p in leaf_positions if not _is_pos_normed(dict(p["metadata"] or {}))
     ]
     # Only un-normed lines are ever queued (Batch A W1, 2026-11-24). A fallback used to queue
     # every leaf line once no un-normed line was left outside processed_ids; the UI loop keeps
@@ -12051,6 +12166,7 @@ async def _auto_apply_chunk(
                                 for c in cands
                                 if c.get("unit_compatible")
                                 and not c.get("spec_conflicts")
+                                and not c.get("material_conflicts")
                                 and not c.get("work_conflicts")
                                 and float(c.get("score") or 0) >= max(data.min_score, 0.72)
                             ],
@@ -12068,10 +12184,9 @@ async def _auto_apply_chunk(
                             precs = await gaudi_analysis.precedent_suggestions(
                                 lane_session, desc, unit, context=section_context, limit=5
                             )
-                        # A size-conflicted analysis, or one naming another work or
-                        # object, is never auto-applied - the same gates the norm
-                        # pick above has (2026-12-03); it stays in the drawer for
-                        # the operator.
+                        # A size-, material- or work/object-conflicted analysis is never
+                        # auto-applied - the same gates the norm pick above has (2026-12-03);
+                        # it stays in the drawer for the operator.
                         best_prec = _prefer_machinery(
                             [
                                 p
@@ -12079,6 +12194,7 @@ async def _auto_apply_chunk(
                                 if p.get("recipe_complete")
                                 and p.get("unit_compatible")
                                 and not p.get("spec_conflicts")
+                                and not p.get("material_conflicts")
                                 and not p.get("work_conflicts")
                                 and float(p.get("score") or 0) >= data.min_score
                             ],
@@ -12127,6 +12243,7 @@ async def _auto_apply_chunk(
                                 for c in cands
                                 if c.get("unit_compatible")
                                 and not c.get("spec_conflicts")
+                                and not c.get("material_conflicts")
                                 and not c.get("work_conflicts")
                                 and float(c.get("score") or 0) >= data.min_score
                             ],
@@ -12135,6 +12252,8 @@ async def _auto_apply_chunk(
                         if best_norm is None:
                             pos_rate = float(_decimal_param(pos["unit_rate"]) or Decimal("0"))
                             if pos_rate > 0:
+                                if cancel_check is not None and cancel_check():
+                                    return ("cancelled", {}, False, None)
                                 fa_out = await apply_inhouse_company_analysis_to_position(
                                     lane_session,
                                     str(pos["id"]),
@@ -12180,6 +12299,8 @@ async def _auto_apply_chunk(
                     body["scale_to_position_rate"] = wants_scale
                     body["scale_confirm"] = wants_scale
                     req = NormAnalysisApplyRequest(**body)
+                    if cancel_check is not None and cancel_check():
+                        return ("cancelled", {}, False, None)
                     try:
                         # Per-position apply (systematic-debugging verified: service.update_position
                         # commits the transaction, so wrapping it in begin_nested() raised
@@ -12346,8 +12467,32 @@ async def _auto_apply_chunk(
         async with async_session_factory() as lane_session:
             lane_service = BOQService(lane_session)
             for i, pos in cursor:
+                if cancel_check is not None and cancel_check():
+                    break
+                # Yield between lines so /cancel and poll requests are serviced immediately.
+                await asyncio.sleep(0)
+                if cancel_check is not None and cancel_check():
+                    break
+                prior_md = (
+                    copy.deepcopy(dict(pos["metadata"] or {}))
+                    if prior_metadata_out is not None
+                    else None
+                )
                 res = await _process_position(pos, lane_session, lane_service)
+                if res[0] == "cancelled":
+                    try:
+                        await lane_session.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 if res[0] == "applied":
+                    is_inhouse = str(res[1].get("jifwr") or "").startswith("ФА-")
+                    if not is_inhouse and cancel_check is not None and cancel_check():
+                        try:
+                            await lane_session.rollback()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break
                     try:
                         await lane_session.commit()
                     except Exception as exc:  # noqa: BLE001 - a failed commit is a skip, never a 500
@@ -12365,6 +12510,9 @@ async def _auto_apply_chunk(
                             False,
                             None,
                         )
+                    else:
+                        if prior_metadata_out is not None and prior_md is not None:
+                            prior_metadata_out[str(pos["id"])] = prior_md
                 else:
                     # A skip may have flushed partial state before it gave up; drop it so the
                     # next line starts on a clean transaction.
@@ -12373,11 +12521,29 @@ async def _auto_apply_chunk(
                     except Exception:  # noqa: BLE001 - recovery must not raise
                         pass
                 indexed[i] = res
+                if on_line_done is not None:
+                    on_line_done(res[0], res[1], res[2], pos)
 
-    await asyncio.gather(
-        *(_worker() for _ in range(min(_LANES, len(work)))),
-        return_exceptions=True,
-    )
+    chunk_boq_meta: dict[str, Any] = {}
+    if work:
+        try:
+            chunk_boq_meta = (
+                await session.execute(
+                    _sql("SELECT metadata FROM oe_boq_boq WHERE id = :b"),
+                    {"b": str(boq_id)},
+                )
+            ).scalar() or {}
+        except Exception:
+            chunk_boq_meta = {}
+
+    _boq_ctx_token = _AUTO_APPLY_BOQ_CTX.set((boq_id, chunk_boq_meta))
+    try:
+        await asyncio.gather(
+            *(_worker() for _ in range(min(_LANES, len(work)))),
+            return_exceptions=True,
+        )
+    finally:
+        _AUTO_APPLY_BOQ_CTX.reset(_boq_ctx_token)
     # A lane that dies before draining its share degrades those lines to
     # skips, never a 500 - same honesty rule as one bad line.
     def _or_skip(i: int) -> tuple[str, dict[str, Any], bool, dict[str, Any] | None]:
@@ -12396,18 +12562,25 @@ async def _auto_apply_chunk(
             None,
         )
 
-    results = [_or_skip(i) for i in range(len(work))]
+    cancelled_mid = bool(cancel_check is not None and cancel_check())
+    if cancelled_mid:
+        completed_indices = sorted(indexed.keys())
+        results = [indexed[i] for i in completed_indices]
+        done_ids = [str(work[i][1]["id"]) for i in completed_indices]
+    else:
+        results = [_or_skip(i) for i in range(len(work))]
+        done_ids = [str(p["id"]) for p in queue[: data.limit]]
     pending_stores: list[dict[str, Any]] = []
-    for kind, payload, was_scaled, pending in results:
+    for kind, item_payload, was_scaled, pending in results:
         if kind == "applied":
             applied += 1
-            applied_items.append(payload)
+            applied_items.append(item_payload)
             if was_scaled:
                 scaled += 1
             if pending is not None:
                 pending_stores.append(pending)
         else:
-            skipped.append(payload)
+            skipped.append(item_payload)
     for ps in pending_stores:
         await _ndc.store(
             session,
@@ -12426,8 +12599,8 @@ async def _auto_apply_chunk(
     return {
         "boq_id": str(boq_id),
         "candidates": len(queue),
-        "processed": min(data.limit, len(queue)),
-        "processed_ids": [str(p["id"]) for p in queue[: data.limit]],
+        "processed": len(done_ids),
+        "processed_ids": done_ids,
         "applied": applied,
         "scaled_to_kcc": scaled,
         "applied_items": applied_items,
@@ -12437,13 +12610,13 @@ async def _auto_apply_chunk(
     }
 
 
-# ── Авто-нормирай as a background job (Batch A W4, 2026-11-24) ─────────────────────────────────
+# ── Авто-нормирай as a background job (Batch A W4, 2026-11-24; stop/rollback/resume 2026-12-03) ──
 #
-# The dialog used to drive 500-line chunks as synchronous requests of 82-195 s each, and a page
-# refresh lost the run. The job loops the same ``_auto_apply_chunk`` server-side, holds the bill's
-# bulk lock for the whole run, and keeps an in-memory progress handle the dialog polls and
-# re-attaches to. Every applied line is committed as it lands (A0), so the work itself is durable;
-# only the handle dies with the process.
+# The job loops ``_auto_apply_chunk`` server-side, holds the bill's bulk lock while running,
+# updates counters per line, halts immediately on ``cancel`` between lines, keeps pre-apply
+# metadata snapshots so the operator can choose Keep vs Discard after stopping, and stores a
+# compact ``auto_norm_checkpoint`` in ``oe_boq_boq.metadata`` so restarting resumes exactly
+# where the previous stopped run ended.
 _AUTO_NORM_JOBS: dict[uuid.UUID, dict[str, Any]] = {}
 _ACTIVE_AUTO_NORM: dict[uuid.UUID, uuid.UUID] = {}
 _AUTO_NORM_TASKS: set[asyncio.Task[Any]] = set()
@@ -12454,6 +12627,12 @@ _AUTO_NORM_CHUNK = 200
 def _auto_norm_view(job: dict[str, Any], items_from: int = 0) -> dict[str, Any]:
     items = job["items"]
     start = max(0, min(int(items_from or 0), len(items)))
+    prior_meta = job.get("prior_metadata") or {}
+    awaiting = bool(
+        job["status"] == "cancelled"
+        and job["applied"] > 0
+        and job.get("resolution") is None
+    )
     return {
         "job_id": str(job["job_id"]),
         "boq_id": str(job["boq_id"]),
@@ -12471,6 +12650,10 @@ def _auto_norm_view(job: dict[str, Any], items_from: int = 0) -> dict[str, Any]:
         "items": items[start:],
         "error": job["error"],
         "cancel_requested": job["cancel"],
+        "awaiting_decision": awaiting,
+        "resolution": job.get("resolution"),
+        "rollback_count": len(prior_meta),
+        "last_ordinal": job.get("last_ordinal"),
     }
 
 
@@ -12481,32 +12664,139 @@ def _auto_norm_prune() -> None:
         for j, job in _AUTO_NORM_JOBS.items()
         if job["status"] != "running" and (now - job["started_at"]).total_seconds() > _AUTO_NORM_TTL_S
     ]:
-        _AUTO_NORM_JOBS.pop(jid, None)
+        dropped = _AUTO_NORM_JOBS.pop(jid, None)
+        if dropped is not None and _ACTIVE_AUTO_NORM.get(dropped["boq_id"]) == jid:
+            _ACTIVE_AUTO_NORM.pop(dropped["boq_id"], None)
 
 
 async def _run_auto_norm_job(job: dict[str, Any], data: NormAutoApplyRequest, user_id: Any, payload: Any) -> None:
     from app.database import async_session_factory
     from app.modules.boq import bulk_lock
+    from app.modules.norm_expansion import norm_decision_cache as _ndc
+    from sqlalchemy import text as _sql
 
     seen: list[str] = []
+    skipped_fps: dict[str, str] = {}
     try:
+        # Load the bill's positions ONCE for the whole job instead of re-fetching full
+        # JSONB metadata on every 200-line chunk.
+        async with async_session_factory() as init_s:
+            positions = (
+                await init_s.execute(
+                    _sql(
+                        "SELECT id, parent_id, ordinal, description, unit, unit_rate, "
+                        "quantity, metadata FROM oe_boq_position "
+                        "WHERE boq_id = :b ORDER BY sort_order, id"
+                    ),
+                    {"b": str(job["boq_id"])},
+                )
+            ).mappings().all()
+            prior_cp = await _load_auto_norm_checkpoint(init_s, job["boq_id"])
+            job["prior_checkpoint"] = copy.deepcopy(prior_cp) if prior_cp else None
+            if not data.resume and prior_cp is not None:
+                await _save_auto_norm_checkpoint(init_s, job["boq_id"], None)
+                await init_s.commit()
+                prior_cp = None
+
+        pos_by_id = {str(p["id"]): p for p in positions}
+        child_ids = {str(p["parent_id"]) for p in positions if p["parent_id"]}
+
+        # Resume: skip previously-skipped lines whose (description, unit, unit_rate)
+        # have not changed since the stopped run, under the same DECISION_LOGIC & min_score.
+        if (
+            data.resume
+            and isinstance(prior_cp, dict)
+            and prior_cp.get("decision_logic") == _ndc.DECISION_LOGIC
+            and abs(float(prior_cp.get("min_score", -1)) - float(data.min_score)) < 1e-4
+        ):
+            stored_fps = prior_cp.get("skipped_fingerprints") or {}
+            if isinstance(stored_fps, dict):
+                for pid, fp in stored_fps.items():
+                    p_row = pos_by_id.get(str(pid))
+                    if p_row is None:
+                        continue
+                    cur_fp = _auto_norm_pos_fingerprint(
+                        p_row["description"], p_row["unit"], p_row["unit_rate"]
+                    )
+                    if cur_fp == fp:
+                        seen.append(str(pid))
+                        skipped_fps[str(pid)] = cur_fp
+
+        seeded_set = set(seen)
+        initial_queue = [
+            p
+            for p in positions
+            if str(p["id"]) not in child_ids
+            and str(p["id"]) not in seeded_set
+            and (p["unit"] or "").strip().lower() not in SECTION_UNITS
+            and (p["description"] or "").strip()
+            and not _is_pos_normed(dict(p["metadata"] or {}))
+        ]
+        job["candidates"] = len(initial_queue)
+        job["remaining"] = len(initial_queue)
+
+        def _on_line_done(kind: str, item_payload: dict[str, Any], was_scaled: bool, pos: Any) -> None:
+            job["processed"] += 1
+            job["remaining"] = max(0, (job["remaining"] or 0) - 1)
+            if pos.get("ordinal") is not None:
+                job["last_ordinal"] = str(pos["ordinal"])
+            if kind == "applied":
+                job["applied"] += 1
+                if was_scaled:
+                    job["scaled_to_kcc"] += 1
+                job["items"].append(item_payload)
+            else:
+                job["skipped"] += 1
+                skipped_fps[str(pos["id"])] = _auto_norm_pos_fingerprint(
+                    pos["description"], pos["unit"], pos["unit_rate"]
+                )
+
         while not job["cancel"]:
             chunk = data.model_copy(update={"processed_ids": list(seen), "limit": _AUTO_NORM_CHUNK})
             async with async_session_factory() as s:
-                out = await _auto_apply_chunk(job["boq_id"], chunk, user_id, payload, s, BOQService(s))
+                out = await _auto_apply_chunk(
+                    job["boq_id"],
+                    chunk,
+                    user_id,
+                    payload,
+                    s,
+                    BOQService(s),
+                    cancel_check=lambda: bool(job["cancel"]),
+                    on_line_done=_on_line_done,
+                    prior_metadata_out=job["prior_metadata"],
+                    preloaded_positions=positions,
+                )
                 await s.commit()
             seen += out.get("processed_ids") or [x["position_id"] for x in out["skipped"]]
-            job["applied"] += out["applied"]
-            job["scaled_to_kcc"] += out["scaled_to_kcc"]
-            job["skipped"] += len(out["skipped"])
-            job["processed"] += out["processed"]
             job["remaining"] = out["remaining"]
-            if job["candidates"] is None:
-                job["candidates"] = out["candidates"]
-            job["items"].extend(out.get("applied_items") or [])
             if out["processed"] == 0 or out["remaining"] <= 0:
                 break
-        job["status"] = "cancelled" if job["cancel"] else "done"
+
+        if job["cancel"]:
+            job["status"] = "cancelled"
+            checkpoint = {
+                "decision_logic": _ndc.DECISION_LOGIC,
+                "min_score": float(data.min_score),
+                "scale_confirm": bool(data.scale_confirm),
+                "last_ordinal": job.get("last_ordinal"),
+                "applied_count": job["applied"],
+                "skipped_count": len(skipped_fps),
+                "remaining_count": int(job["remaining"] or 0),
+                "skipped_fingerprints": skipped_fps,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            async with async_session_factory() as cp_s:
+                await _save_auto_norm_checkpoint(cp_s, job["boq_id"], checkpoint)
+                await cp_s.commit()
+            if job["applied"] == 0:
+                job["resolution"] = "kept"
+                job["prior_metadata"].clear()
+        else:
+            job["status"] = "done"
+            job["prior_metadata"].clear()
+            async with async_session_factory() as cp_s:
+                await _save_auto_norm_checkpoint(cp_s, job["boq_id"], None)
+                await cp_s.commit()
     except Exception as exc:  # noqa: BLE001 - the job handle is where it lands
         logger.exception("auto-norm job %s failed: %s", job["job_id"], exc)
         job["status"] = "failed"
@@ -12516,9 +12806,86 @@ async def _run_auto_norm_job(job: dict[str, Any], data: NormAutoApplyRequest, us
             job["status"] = "failed"
             job["error"] = "job interrupted"
         job["finished_at"] = datetime.now(UTC)
-        if _ACTIVE_AUTO_NORM.get(job["boq_id"]) == job["job_id"]:
+        keep_active_for_decision = (
+            job["status"] == "cancelled"
+            and job["applied"] > 0
+            and job.get("resolution") is None
+        )
+        if not keep_active_for_decision and _ACTIVE_AUTO_NORM.get(job["boq_id"]) == job["job_id"]:
             _ACTIVE_AUTO_NORM.pop(job["boq_id"], None)
         bulk_lock.release(job["boq_id"], job["lock_token"])
+
+
+@router.get(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/checkpoint",
+    summary="Read any saved resume checkpoint for Авто-нормирай on this bill",
+    response_model=None,
+)
+async def get_auto_norm_checkpoint(
+    boq_id: uuid.UUID,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+    min_score: float = 0.80,
+) -> dict[str, Any]:
+    from app.modules.norm_expansion import norm_decision_cache as _ndc
+    from sqlalchemy import text as _sql
+
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    positions = (
+        await session.execute(
+            _sql(
+                "SELECT id, parent_id, ordinal, description, unit, unit_rate, metadata "
+                "FROM oe_boq_position WHERE boq_id = :b ORDER BY sort_order, id"
+            ),
+            {"b": str(boq_id)},
+        )
+    ).mappings().all()
+    child_ids = {str(p["parent_id"]) for p in positions if p["parent_id"]}
+    unnormed = [
+        p
+        for p in positions
+        if str(p["id"]) not in child_ids
+        and (p["unit"] or "").strip().lower() not in SECTION_UNITS
+        and (p["description"] or "").strip()
+        and not _is_pos_normed(dict(p["metadata"] or {}))
+    ]
+    cp = await _load_auto_norm_checkpoint(session, boq_id)
+    if not cp:
+        return {
+            "has_checkpoint": False,
+            "last_ordinal": None,
+            "applied_count": 0,
+            "skipped_count": 0,
+            "remaining_resume": len(unnormed),
+            "remaining_all": len(unnormed),
+            "updated_at": None,
+            "decision_logic_matches": True,
+        }
+    logic_ok = (
+        cp.get("decision_logic") == _ndc.DECISION_LOGIC
+        and abs(float(cp.get("min_score", -1)) - float(min_score)) < 1e-4
+    )
+    stored_fps = cp.get("skipped_fingerprints") if isinstance(cp.get("skipped_fingerprints"), dict) else {}
+    skippable = 0
+    if logic_ok:
+        for p in unnormed:
+            pid = str(p["id"])
+            if pid in stored_fps and stored_fps[pid] == _auto_norm_pos_fingerprint(
+                p["description"], p["unit"], p["unit_rate"]
+            ):
+                skippable += 1
+    remaining_resume = max(0, len(unnormed) - skippable)
+    return {
+        "has_checkpoint": bool(logic_ok and (skippable > 0 or cp.get("last_ordinal"))),
+        "last_ordinal": cp.get("last_ordinal"),
+        "applied_count": int(cp.get("applied_count") or 0),
+        "skipped_count": skippable,
+        "remaining_resume": remaining_resume,
+        "remaining_all": len(unnormed),
+        "updated_at": cp.get("updated_at"),
+        "decision_logic_matches": logic_ok,
+    }
 
 
 @router.post(
@@ -12546,8 +12913,14 @@ async def start_auto_norm_job(
     await _verify_boq_owner(session, boq_id, user_id, payload)
     _auto_norm_prune()
     active = _ACTIVE_AUTO_NORM.get(boq_id)
-    if active is not None and (job := _AUTO_NORM_JOBS.get(active)) is not None:
-        return _auto_norm_view(job)
+    if active is not None and (existing_job := _AUTO_NORM_JOBS.get(active)) is not None:
+        if existing_job["status"] == "running":
+            return _auto_norm_view(existing_job)
+        # A previous cancelled job awaiting decision is implicitly finalized as kept when
+        # the operator explicitly starts a fresh/resumed pass.
+        existing_job["resolution"] = existing_job.get("resolution") or "kept"
+        existing_job["prior_metadata"].clear()
+        _ACTIVE_AUTO_NORM.pop(boq_id, None)
     from app.modules.boq import bulk_lock
 
     try:
@@ -12570,6 +12943,10 @@ async def start_auto_norm_job(
         "error": None,
         "cancel": False,
         "lock_token": token,
+        "prior_metadata": {},
+        "prior_checkpoint": None,
+        "resolution": None,
+        "last_ordinal": None,
     }
     _AUTO_NORM_JOBS[job["job_id"]] = job
     _ACTIVE_AUTO_NORM[boq_id] = job["job_id"]
@@ -12581,7 +12958,7 @@ async def start_auto_norm_job(
 
 @router.get(
     "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/active",
-    summary="The running Авто-нормирай job for this bill, if any (re-attach after a refresh)",
+    summary="The running (or stopped awaiting decision) Авто-нормирай job for this bill",
     response_model=None,
 )
 async def get_active_auto_norm_job(
@@ -12624,7 +13001,7 @@ async def get_auto_norm_job(
 
 @router.post(
     "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/{job_id}/cancel",
-    summary="Stop an Авто-нормирай job after its current chunk (applied lines stay applied)",
+    summary="Stop an Авто-нормирай job promptly between lines (then prompt Keep vs Discard)",
     dependencies=[Depends(RequirePermission("boq.update"))],
     response_model=None,
 )
@@ -12641,6 +13018,58 @@ async def cancel_auto_norm_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Авто-нормирай job not found")
     if job["status"] == "running":
         job["cancel"] = True
+    return _auto_norm_view(job)
+
+
+@router.post(
+    "/boqs/{boq_id}/norm-analysis/auto-apply/jobs/{job_id}/resolve",
+    summary="Keep applied rows (with resume checkpoint) or discard/rollback after stopping",
+    dependencies=[Depends(RequirePermission("boq.update"))],
+    response_model=None,
+)
+async def resolve_auto_norm_job(
+    boq_id: uuid.UUID,
+    job_id: uuid.UUID,
+    data: NormAutoJobResolveRequest,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
+    session: SessionDep,
+) -> dict[str, Any]:
+    from app.modules.boq import bulk_lock
+
+    await _verify_boq_owner(session, boq_id, user_id, payload)
+    job = _AUTO_NORM_JOBS.get(job_id)
+    if job is None or job["boq_id"] != boq_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Авто-нормирай job not found")
+    if job["status"] == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Job is still running - wait for cancellation to settle before resolving",
+        )
+    if job.get("resolution") is not None:
+        return _auto_norm_view(job)
+    if data.action == "keep":
+        job["resolution"] = "kept"
+        job["prior_metadata"].clear()
+        if _ACTIVE_AUTO_NORM.get(boq_id) == job_id:
+            _ACTIVE_AUTO_NORM.pop(boq_id, None)
+        return _auto_norm_view(job)
+
+    # action == "discard": restore every position's pre-run metadata atomically and
+    # restore any pre-run checkpoint.
+    async with bulk_lock.hold(boq_id, "auto_norm"):
+        prior_meta = dict(job.get("prior_metadata") or {})
+        if prior_meta:
+            await _restore_positions_metadata(session, prior_meta)
+        await _save_auto_norm_checkpoint(session, boq_id, job.get("prior_checkpoint"))
+        await session.commit()
+    job["resolution"] = "discarded"
+    job["applied"] = 0
+    job["scaled_to_kcc"] = 0
+    job["items"] = []
+    job["prior_metadata"].clear()
+    if _ACTIVE_AUTO_NORM.get(boq_id) == job_id:
+        _ACTIVE_AUTO_NORM.pop(boq_id, None)
     return _auto_norm_view(job)
 
 
@@ -12698,8 +13127,11 @@ async def create_boq_tender_package(
     )
 
     await _verify_boq_owner(session, boq_id, user_id, payload)
+    from app.modules.boq import bulk_lock
+
     req = TenderPackageRequest(**(data or {}))
-    res = await generate_boq_tender_package(session, str(boq_id), req)
+    async with bulk_lock.hold(boq_id, "tender_package"):
+        res = await generate_boq_tender_package(session, str(boq_id), req)
     try:
         from pathlib import Path as _Path
 
@@ -13539,13 +13971,15 @@ async def _price_suggestions_pass(session: Any, boq_id: uuid.UUID, service: "BOQ
     every bulk write lane takes the per-BOQ advisory lock first.
     """
     from app.core.db_locks import BoqWriteLock
+    from app.modules.boq import bulk_lock
 
-    lock = BoqWriteLock(session, boq_id)
-    await lock.acquire()
-    try:
-        return await _price_suggestions_pass_unlocked(session, boq_id, service)
-    finally:
-        await lock.release()
+    async with bulk_lock.hold(boq_id, "price_suggestions"):
+        lock = BoqWriteLock(session, boq_id)
+        await lock.acquire()
+        try:
+            return await _price_suggestions_pass_unlocked(session, boq_id, service)
+        finally:
+            await lock.release()
 
 
 async def _price_suggestions_pass_unlocked(session: Any, boq_id: uuid.UUID, service: "BOQService") -> dict[str, Any]:

@@ -28,7 +28,7 @@ import logging
 import math
 import re
 import time
-from bisect import bisect_left
+from bisect import bisect_left, insort
 from functools import lru_cache
 from decimal import Decimal
 from typing import Any, Iterable, Mapping, Sequence
@@ -79,6 +79,9 @@ from app.modules.cost_match.bulgarian import (
     deabbreviate,
     parse_work,
 )
+from app.modules.cost_match.bulgarian import PURPOSE_MARK, _for_another_thing
+from app.modules.cost_match.gate import kind_verdict
+from app.modules.cost_match.sign import sign as _sign_object
 from app.modules.cost_match.vocab.operations_bg import op_families
 from app.modules.cost_match.matcher import (
     _unit_key,
@@ -89,7 +92,7 @@ from app.modules.cost_match.matcher import (
     unit_rate_factor,
     units_compatible,
 )
-from app.modules.cost_match.work_catalog import canonical_work, definitions
+from app.modules.cost_match.work_catalog import canonical_work, definitions, kinds_named
 from app.modules.cost_match.source_labels import extract_tender_id
 from app.modules.cost_match.vocab.materials_bg import material_covers
 from app.modules.norm_expansion.machinery import machinery_demand, precedent_has_machinery
@@ -690,6 +693,50 @@ def _label_conflict(line: str, cand: str) -> str | None:
     return "label_line_no_shared_word"
 
 
+@lru_cache(maxsize=65536)
+def _line_object_sig(line: str):
+    """The corpus price lane's reading of the object a bill LINE names (family, kinds, naming words) -
+    signed once per line."""
+    return _sign_object(line, None)
+
+
+@lru_cache(maxsize=262144)
+def _object_kind_verdict(line: str, cand: str) -> tuple[str, str]:
+    """The price gate's kind law (``gate.kind_verdict``) for a candidate that names the line's own object
+    FAMILY, when the line names a KIND of it:
+
+    ``('other_kind', '<family>:<line kinds>:<candidate kinds>')`` - the candidate names another kind
+    ("клякало" against "биде", a three-phase socket against a schuko): another object;
+    ``('unproven', '<family>')`` - the candidate names no kind: not contradicted, but no proof either;
+    ``('', '')`` - the same kind, a candidate that never names the family, or nothing to judge.
+
+    A side that names a thing FOR the object ("шлаух за тръба") is not judged: the kinds describe the
+    object, not the thing - the complement law of ``_object_conflict`` reads those. Only the LINE is signed;
+    a candidate is read with the family's own patterns (one object pattern, then its kind patterns) -
+    a full signature of every candidate cost +50-70% per line when measured."""
+    q = _line_object_sig(line)
+    family = q.object_family
+    if not family or not q.object_kinds or PURPOSE_MARK in q.object_name:
+        return ("", "")
+    pattern = _OBJECT_PATTERNS.get(family)
+    if pattern is None:
+        return ("", "")
+    head = _work_head_text(cand)
+    m = pattern.search(head)
+    if m is None:
+        return ("", "")
+    start = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+    if _for_another_thing(head, start):
+        return ("", "")
+    c_kinds = kinds_named(family, head)
+    verdict = kind_verdict(q.object_kinds, c_kinds)
+    if verdict == "kind_mismatch":
+        return ("other_kind", f"{family}:{'+'.join(q.object_kinds)}:{'+'.join(sorted(c_kinds))}")
+    if verdict == "kind_unproven":
+        return ("unproven", family)
+    return ("", "")
+
+
 @lru_cache(maxsize=262144)
 def _work_conflicts_cached(line: str, cand: str, context: str) -> tuple[str, ...]:
     out: list[str] = []
@@ -701,6 +748,12 @@ def _work_conflicts_cached(line: str, cand: str, context: str) -> tuple[str, ...
     obj = _object_conflict(line, cand)
     if obj:
         out.append(obj)
+    else:
+        # another KIND of the line's own object family (2026-12-04): the same proof the price gate asks
+        verdict, detail = _object_kind_verdict(line, cand)
+        if verdict == "other_kind":
+            fam, _, kinds = detail.partition(":")
+            out.append(f"object:{fam}:other_kind:{kinds}")
     label = _label_conflict(line, cand)
     if label:
         out.append(label)
@@ -1147,7 +1200,7 @@ def hot_reload_norm_caches() -> dict[str, Any]:
     _op_families.cache_clear()
     for _identity_cache in (
         _work_head_text, _is_op_word, _clause_op_families, _work_direction, _object_role,
-        _line_complement_objects, _work_conflicts_cached,
+        _line_complement_objects, _work_conflicts_cached, _line_object_sig, _object_kind_verdict,
     ):
         _identity_cache.cache_clear()
     try:
@@ -2456,13 +2509,10 @@ async def norm_candidates(
         for c in out:
             if _now() >= _breath.deadline:
                 await _breath.tick()
-            c_mats = frozenset(_cached_canonical_work(c["name"]).materials or ())
-            # Same coverage law as the V2 gate: compound/cover materials
-            # (керамогранит covers ceramic, вароцимент covers вар+цимент)
-            # legitimately price the ask - the conflict is only what the
-            # expanded candidate set still cannot cover.
-            uncovered = sorted(q_mats - material_covers(c_mats))
-            c["material_conflicts"] = uncovered if c_mats else []
+            # Same rival-material law as precedent_suggestions (2026-12-03):
+            # a conflict fires only when each side names a material the other
+            # does not cover, never when a candidate is silent on a secondary material.
+            c["material_conflicts"] = _rival_material_conflicts(q_mats, c["name"])
             if c["material_conflicts"]:
                 c["score"] = round(c["score"] * _SPEC_CONFLICT_PENALTY, 4)
     # Work and object identity (2026-12-03): a norm that names another work or
@@ -2484,12 +2534,19 @@ async def norm_candidates(
                 # the shared object word is the complement of another head noun -
                 # the very misreading the same-object boost would reward
                 pass
+            elif cobj == qobj and _object_kind_verdict(description, c["name"])[0] == "unproven":
+                # the line names a kind of the object and the norm names none: it shares the family,
+                # not the proven thing - no same-object boost (2026-12-04; the boost used to lift every
+                # norm of the family over the auto-apply floor: 'заземление с един кол' took
+                # 'ЗАЗЕМЛЕНИЕ НА ТЕЛЕФОНЕН КАБЕЛ')
+                pass
             elif cobj == qobj:
                 boosted = c["score"] * (1.0 + 0.8 * (1.0 - c["score"]))
                 if (
                     c["unit_compatible"]
                     and not c["op_mismatch"]
                     and not c["spec_conflicts"]
+                    and not c["material_conflicts"]
                     and not c["work_conflicts"]
                     and boosted >= 0.45
                 ):
@@ -4973,6 +5030,192 @@ def _rival_material_conflicts(
     return sorted(uncovered)
 
 
+def _rank_precedent_survivors(
+    idx: dict[str, Any],
+    description: str,
+    context: str | None,
+    *,
+    qtoks: frozenset[str],
+    q_core: frozenset[str],
+    q_compact: str,
+    q_core_compact: str,
+    q_raw: str,
+    q_unit: str,
+    q_gcore: str,
+    ctx_toks: frozenset[str],
+    evid: frozenset[str],
+    uidf: dict[str, float] | None,
+    un: int | None,
+    df_base: Mapping[str, int],
+    idf_n_base: int,
+    limit: int,
+) -> tuple[
+    list[tuple[float, str]],
+    dict[str, int],
+    dict[str, list[str]],
+    dict[str, list[str]],
+    dict[str, list[str]],
+    set[str],
+]:
+    """Pure-Python survivor selection, TF-IDF scoring, and conflict-nudged top-K cut.
+
+    Runs off the asyncio event loop via ``asyncio.to_thread`` so batch
+    auto-norming never stalls unrelated requests.
+    """
+    post, meta = idx["post"], idx["meta"]
+    post_keys = idx.get("post_keys") or frozenset(post)
+    pmatched_memo: dict[str, set[str]] = idx.setdefault("pmatched_memo", {})
+    compact_map: dict[str, set[str]] = idx.get("compact_map") or {}
+
+    def _pmatched(w: str) -> set[str]:
+        cached = pmatched_memo.get(w)
+        if cached is not None:
+            return cached
+        fw = _fold_yi(w)
+        hits: set[str] = set()
+        i = bisect_left(idx["fold_sorted"], fw)
+        while i < len(idx["fold_sorted"]) and idx["fold_sorted"][i].startswith(fw):
+            hits |= idx["fold"][idx["fold_sorted"][i]]
+            i += 1
+        for k in range(3, len(fw)):
+            hits |= idx["fold"].get(fw[:k], set())
+        res = hits & post_keys
+        pmatched_memo[w] = res
+        return res
+
+    line_groups: dict[str, set[str]] = {t: set() for t in qtoks}
+    for tok in sorted(qtoks):
+        for g in _syn_groups(tok):
+            line_groups[tok].update(
+                r for r in _NORM_SYN_GROUPS[g] if len(r) >= 4 and r not in qtoks
+            )
+
+    def _ids(w: str) -> set[str]:
+        pm = _pmatched(w)
+        return set().union(*(post[t] for t in pm)) if pm else set()
+
+    line_hits: list[tuple[int, str, set[str]]] = []
+    for owner in sorted(line_groups):
+        own_ids = _ids(owner)
+        ids = set(own_ids)
+        for r in sorted(line_groups[owner]):
+            ids |= _ids(r)
+        if ids:
+            line_hits.append((len(own_ids) if own_ids else len(ids), owner, ids))
+    ctx_hits: list[tuple[int, str, set[str]]] = []
+    for w in sorted(ctx_toks):
+        ids = _ids(w)
+        if ids:
+            ctx_hits.append((len(ids), w, ids))
+    line_hits.sort(key=lambda wh: (wh[0], wh[1]))
+    ctx_hits.sort(key=lambda wh: (wh[0], wh[1]))
+    word_hits = [(w, ids) for _, w, ids in line_hits] + [(w, ids) for _, w, ids in ctx_hits]
+    surv: set[str] = set()
+    for _k in (q_raw, q_unit, q_gcore):
+        if _k and _k in compact_map:
+            surv |= compact_map[_k]
+    if q_compact and q_compact in compact_map:
+        surv |= compact_map[q_compact]
+    if q_core_compact and q_core_compact in compact_map:
+        surv |= compact_map[q_core_compact]
+
+    k = 0
+    while k < len(word_hits) and (
+        k < _PREC_ANCHOR_WORDS or len(surv) < _PREC_SURVIVOR_MIN
+    ):
+        surv |= word_hits[k][1]
+        k += 1
+    if not surv:
+        return [], {}, {}, {}, {}, set()
+
+    seen_nm: dict[str, str] = {}
+    for pid in surv:
+        key = meta[pid].get("compact") or _fold_yi(" ".join(sorted(meta[pid]["name_toks"])))
+        if key not in seen_nm or (meta[pid]["inst"], seen_nm[key]) > (meta[seen_nm[key]]["inst"], pid):
+            seen_nm[key] = pid
+    surv = set(seen_nm.values())
+
+    if uidf is None or un is None:
+        udf: dict[str, int] = dict(df_base)
+        for t, ids in post.items():
+            udf[t] = udf.get(t, 0) + len(ids)
+        un = idf_n_base + len(meta)
+        uidf = {t: math.log1p(un / d) for t, d in udf.items()}
+
+    q_specs = comparable_specs(description)
+    scored: list[tuple[float, str]] = []
+    exact_tier: dict[str, int] = {}
+    for pid in surv:
+        m_ = meta[pid]
+        if q_raw and m_.get("compact") == q_raw:
+            exact_tier[pid] = 2
+            scored.append((1.0, pid))
+            continue
+        if q_compact and (
+            m_.get("ncompact") in (q_compact, q_core_compact)
+            or (q_unit and m_.get("nunit") == q_unit)
+            or (q_gcore and m_.get("ncore") == q_gcore)
+        ):
+            exact_tier[pid] = 1
+            scored.append((1.0, pid))
+            continue
+        ct = meta[pid]["tokens"]
+        s_full = _score(qtoks, ct, uidf, un, ctx=ctx_toks)
+        s_core = _score(q_core, ct, uidf, un, ctx=ctx_toks) if q_core and q_core != qtoks else s_full
+        s = max(s_full, s_core)
+        if s <= 0:
+            continue
+        if _score(evid, ct, uidf, un) <= 0:
+            continue
+        scored.append((min(s, 0.99), pid))
+    if not scored:
+        return [], {}, {}, {}, {}, set()
+
+    demand = machinery_demand(description)
+    q_mats = frozenset(_cached_canonical_work(description).materials or ())
+    spec_conf: dict[str, list[str]] = {}
+    mat_conf: dict[str, list[str]] = {}
+    work_conf: dict[str, list[str]] = {}
+
+    def _base_s(s: float, pid: str) -> float:
+        if demand and not meta[pid].get("mech"):
+            return s * _MACHINERY_MISSING_PENALTY
+        return s
+
+    def _conflict_factor(pid: str) -> float:
+        name = meta[pid].get("name") or ""
+        spec_conf[pid] = spec_conflicts(description, name) if q_specs else []
+        mat_conf[pid] = _rival_material_conflicts(q_mats, name)
+        work_conf[pid] = work_conflicts(description, name, context)
+        f = 1.0
+        if spec_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        if mat_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        if work_conf[pid]:
+            f *= _SPEC_CONFLICT_PENALTY
+        return f
+
+    def _rank_key(r: float, pid: str) -> tuple[float, int, str]:
+        return (-r, -exact_tier.get(pid, 0), pid)
+
+    keep = limit * 2
+    raw_s = {pid: s for s, pid in scored}
+    scored.sort(key=lambda x: _rank_key(_base_s(x[0], x[1]), x[1]))
+    ranked_keys: list[tuple[float, int, str]] = []
+    for s, pid in scored:
+        b = _base_s(s, pid)
+        if len(ranked_keys) >= keep and b < -ranked_keys[keep - 1][0]:
+            break
+        rk = _rank_key(b * _conflict_factor(pid), pid)
+        if len(ranked_keys) < keep or rk < ranked_keys[-1]:
+            insort(ranked_keys, rk)
+            if len(ranked_keys) > keep:
+                ranked_keys.pop()
+    top = [(raw_s[pid], pid) for _neg_r, _neg_tier, pid in ranked_keys]
+    return top, exact_tier, spec_conf, mat_conf, work_conf, demand
+
+
 async def precedent_suggestions(
     session: AsyncSession,
     description: str,
@@ -5014,209 +5257,37 @@ async def precedent_suggestions(
         ) - qtoks
     evid = _evidence_tokens(qtoks) or qtoks
 
-    post, meta = idx["post"], idx["meta"]
-    post_keys = idx.get("post_keys") or frozenset(post)
-    pmatched_memo: dict[str, set[str]] = idx.setdefault("pmatched_memo", {})
-    compact_map: dict[str, set[str]] = idx.get("compact_map") or {}
-
-    def _pmatched(w: str) -> set[str]:
-        cached = pmatched_memo.get(w)
-        if cached is not None:
-            return cached
-        fw = _fold_yi(w)
-        hits: set[str] = set()
-        i = bisect_left(idx["fold_sorted"], fw)
-        while i < len(idx["fold_sorted"]) and idx["fold_sorted"][i].startswith(fw):
-            hits |= idx["fold"][idx["fold_sorted"][i]]
-            i += 1
-        for k in range(3, len(fw)):
-            hits |= idx["fold"].get(fw[:k], set())
-        res = hits & post_keys
-        pmatched_memo[w] = res
-        return res
-
-    # Recall anchors are the LINE'S OWN WORDS (2026-12-03). Synonym roots
-    # still widen recall - 'почистване' must still reach analyses that only
-    # say 'изсичане' - but only inside the group of the line word they
-    # expand, never as anchors of their own. Before, every root of a word's
-    # synonym group was a standalone candidate and the rarest words were
-    # taken first: 'демонтаж' expands to 14 roots (събаряне, изваждане,
-    # изкореняване...) that are rarer than the line's nouns, so they filled
-    # the anchor slots and the survivor pool before 'осветително' or 'стълб'
-    # were ever read - line 1 of КСС1 got only 'Премахване на стъбло на
-    # дърво'. Measured: the pool held none of the line's own words on 45.7%
-    # of КСС1, 24.9% of rel3000test, 33.7% of HOLDOUT_KCC_ALL.
-    # A group ranks by its OWN word's posting size (the synonyms' size only
-    # when the line's word itself is absent from the analyses); section
-    # words follow the line's words.
-    _breath = _LoopBreath()
-    line_groups: dict[str, set[str]] = {t: set() for t in qtoks}
-    for tok in sorted(qtoks):
-        for g in _syn_groups(tok):
-            line_groups[tok].update(
-                r for r in _NORM_SYN_GROUPS[g] if len(r) >= 4 and r not in qtoks
-            )
-
-    def _ids(w: str) -> set[str]:
-        pm = _pmatched(w)
-        return set().union(*(post[t] for t in pm)) if pm else set()
-
-    line_hits: list[tuple[int, str, set[str]]] = []
-    for owner in sorted(line_groups):
-        if _now() >= _breath.deadline:
-            await _breath.tick()
-        own_ids = _ids(owner)
-        ids = set(own_ids)
-        for r in sorted(line_groups[owner]):
-            ids |= _ids(r)
-        if ids:
-            line_hits.append((len(own_ids) if own_ids else len(ids), owner, ids))
-    ctx_hits: list[tuple[int, str, set[str]]] = []
-    for w in sorted(ctx_toks):
-        ids = _ids(w)
-        if ids:
-            ctx_hits.append((len(ids), w, ids))
-    # Total order (F12): equal-df words used to tie in set/hash order, so the
-    # anchor-word cutoff admitted a different pool on every process run.
-    line_hits.sort(key=lambda wh: (wh[0], wh[1]))
-    ctx_hits.sort(key=lambda wh: (wh[0], wh[1]))
-    word_hits = [(w, ids) for _, w, ids in line_hits] + [(w, ids) for _, w, ids in ctx_hits]
-    surv: set[str] = set()
-    # Direct exact/spaceless PDF hits always enter survival pool first
-    for _k in (q_raw, q_unit, q_gcore):
-        if _k and _k in compact_map:
-            surv |= compact_map[_k]
-    if q_compact and q_compact in compact_map:
-        surv |= compact_map[q_compact]
-    if q_core_compact and q_core_compact in compact_map:
-        surv |= compact_map[q_core_compact]
-
-    k = 0
-    while k < len(word_hits) and (
-        k < _PREC_ANCHOR_WORDS or len(surv) < _PREC_SURVIVOR_MIN
-    ):
-        surv |= word_hits[k][1]
-        k += 1
-    if not surv:
-        return []
-
-    seen_nm: dict[str, str] = {}
-    for pid in surv:
-        if _now() >= _breath.deadline:
-            await _breath.tick()
-        key = meta[pid].get("compact") or _fold_yi(" ".join(sorted(meta[pid]["name_toks"])))
-        # equal instance counts: lowest id wins (F12 - was set-iteration order)
-        if key not in seen_nm or (meta[pid]["inst"], seen_nm[key]) > (meta[seen_nm[key]]["inst"], pid):
-            seen_nm[key] = pid
-    surv = set(seen_nm.values())
-
     uidf = idx.get("uidf")
     un = idx.get("un")
     if uidf is None or un is None:
         await _token_idf(session)
-        udf: dict[str, int] = dict(_df_cache)
-        for t, ids in post.items():
-            if _now() >= _breath.deadline:
-                await _breath.tick()
-            udf[t] = udf.get(t, 0) + len(ids)
-        un = _idf_n + len(meta)
-        uidf = {t: math.log1p(un / d) for t, d in udf.items()}
 
-    q_specs = comparable_specs(description)
+    top, exact_tier, spec_conf, mat_conf, work_conf, demand = await asyncio.to_thread(
+        _rank_precedent_survivors,
+        idx,
+        description,
+        context,
+        qtoks=qtoks,
+        q_core=q_core,
+        q_compact=q_compact,
+        q_core_compact=q_core_compact,
+        q_raw=q_raw,
+        q_unit=q_unit,
+        q_gcore=q_gcore,
+        ctx_toks=ctx_toks,
+        evid=evid,
+        uidf=uidf,
+        un=un,
+        df_base=_df_cache or {},
+        idf_n_base=_idf_n,
+        limit=limit,
+    )
+    if not top:
+        return []
+
+    _breath = _LoopBreath()
     composite = _is_composite_supply_line(description)
     stems = _composite_line_stems(description) if composite else frozenset()
-
-    scored: list[tuple[float, str]] = []
-    # 2 = word-for-word name, 1 = equal after normalization, 0 = vocabulary score only
-    exact_tier: dict[str, int] = {}
-    for pid in surv:
-        if _now() >= _breath.deadline:
-            await _breath.tick()
-        m_ = meta[pid]
-        if q_raw and m_.get("compact") == q_raw:
-            exact_tier[pid] = 2
-            scored.append((1.0, pid))
-            continue
-        if q_compact and (
-            m_.get("ncompact") in (q_compact, q_core_compact)
-            or (q_unit and m_.get("nunit") == q_unit)
-            or (q_gcore and m_.get("ncore") == q_gcore)
-        ):
-            exact_tier[pid] = 1
-            scored.append((1.0, pid))
-            continue
-        ct = meta[pid]["tokens"]
-        s_full = _score(qtoks, ct, uidf, un, ctx=ctx_toks)
-        s_core = _score(q_core, ct, uidf, un, ctx=ctx_toks) if q_core and q_core != qtoks else s_full
-        s = max(s_full, s_core)
-        if s <= 0:
-            continue
-        if _score(evid, ct, uidf, un) <= 0:
-            continue
-        scored.append((min(s, 0.99), pid))
-    if not scored:
-        return []
-    # Machinery demand (2026-12-03): when the line's work cannot be done
-    # without a machine, an analysis listing none ranks below one that does -
-    # applied before the top-N cut, else a machine-carrying analysis just
-    # outside the cut never reaches the list. Never a veto: it stays visible.
-    demand = machinery_demand(description)
-    # Size and material conflicts (2026-12-03): the same nudge the norm scorer
-    # gives a wrong-size or wrong-material norm, applied here before the cut -
-    # after it (and after the 0.78 floor lift) a conflicted 0.95 analysis
-    # still cleared 0.8 and a right one just below two conflicted rivals never
-    # reached the list. Never a veto: a conflicted analysis stays visible.
-    q_mats = frozenset(_cached_canonical_work(description).materials or ())
-    spec_conf: dict[str, list[str]] = {}
-    mat_conf: dict[str, list[str]] = {}
-    # Work and object identity (2026-12-03): the same nudge before the cut for an
-    # analysis that names another work or object - this scorer had no operation
-    # check and read the object only below 0.70 ('демонтаж на ел. табло' took
-    # 'Доставка и монтаж на DC ел. табло' at 0.95).
-    work_conf: dict[str, list[str]] = {}
-
-    def _base_s(s: float, pid: str) -> float:
-        if demand and not meta[pid].get("mech"):
-            return s * _MACHINERY_MISSING_PENALTY
-        return s
-
-    def _conflict_factor(pid: str) -> float:
-        name = meta[pid].get("name") or ""
-        spec_conf[pid] = spec_conflicts(description, name) if q_specs else []
-        mat_conf[pid] = _rival_material_conflicts(q_mats, name)
-        work_conf[pid] = work_conflicts(description, name, context)
-        f = 1.0
-        if spec_conf[pid]:
-            f *= _SPEC_CONFLICT_PENALTY
-        if mat_conf[pid]:
-            f *= _SPEC_CONFLICT_PENALTY
-        if work_conf[pid]:
-            f *= _SPEC_CONFLICT_PENALTY
-        return f
-
-    # tier inside equal scores: many rows can tie at 1.0 and the top-N cut must keep the
-    # word-for-word one (item 1 / F11)
-    def _rank_key(r: float, pid: str) -> tuple[float, int, str]:
-        return (-r, -exact_tier.get(pid, 0), pid)
-
-    # Conflicts are read only while a survivor can still make the cut: the
-    # nudges only lower a score, so once a survivor's unnudged score is below
-    # the cut's last nudged score, it and every survivor after it stay out.
-    # Same cut as nudging every survivor - without reading every name (cold
-    # process, 600 lines: 184 ms/line nudging all vs 104 before).
-    keep = limit * 2
-    raw_s = {pid: s for s, pid in scored}
-    scored.sort(key=lambda x: _rank_key(_base_s(x[0], x[1]), x[1]))
-    ranked: list[tuple[float, str]] = []
-    for s, pid in scored:
-        if _now() >= _breath.deadline:
-            await _breath.tick()
-        b = _base_s(s, pid)
-        if len(ranked) >= keep and b < ranked[keep - 1][0]:
-            break
-        ranked.append((b * _conflict_factor(pid), pid))
-        ranked.sort(key=lambda x: _rank_key(x[0], x[1]))
-    top = [(raw_s[pid], pid) for _r, pid in ranked[:keep]]
 
     rows = (
         await session.execute(

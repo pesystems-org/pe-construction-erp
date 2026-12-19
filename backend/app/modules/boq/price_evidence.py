@@ -61,6 +61,10 @@ _VETO_BG = {
     "residual_unproven": "недоказана работа",
     "work_mismatch": "различна работа",
     "accessory_scope": "аксесорна работа",
+    "kind_mismatch": "друг вид обект",
+    "kind_unproven": "видът не е доказан",
+    "name_mismatch": "обектът е назован различно",
+    "name_unproven": "обектът не е назован",
     "non_market_source": "не е пазарна оферта",
     "other_bidder": "оферта на друга фирма",
 }

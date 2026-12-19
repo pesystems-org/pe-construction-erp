@@ -28,6 +28,8 @@ KIND_LABELS: dict[str, str] = {
     "auto_norm": "Авто-нормирай",
     "match": "корпусно съпоставяне",
     "confirm": "масово потвърждаване",
+    "price_suggestions": "ценови предложения",
+    "tender_package": "генериране на тръжен пакет",
 }
 
 _HELD: dict[str, dict[str, Any]] = {}

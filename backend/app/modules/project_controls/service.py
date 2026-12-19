@@ -11,7 +11,6 @@ cross-module drill URL. Pure read-only.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -233,7 +232,10 @@ class ProjectControlsService:
                 allowed_project_ids=allowed_project_ids,
             )
 
-        results = await asyncio.gather(*[_one(code) for _, code in flat])
+        results: list[kpi_registry.KPIComputation] = []
+        with kpi_registry.evm_snapshot_memo():
+            for _, code in flat:
+                results.append(await _one(code))
         by_code: dict[str, kpi_registry.KPIComputation] = {
             code: comp for (_, code), comp in zip(flat, results, strict=True)
         }

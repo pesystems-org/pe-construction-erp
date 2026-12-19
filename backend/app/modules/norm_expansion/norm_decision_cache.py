@@ -186,7 +186,9 @@ def decision_key(
 # identity-v3 (2026-12-03): inch sizes / bore brackets / ⌀ / Di read where texts
 # are compared, and a norm or analysis naming another work or object than the
 # line (``work_conflicts``) is never auto-applied.
-DECISION_LOGIC = "identity-v3"
+# material-v4 (2026-12-03): norm_candidates adopts the rival material law and
+# refuses floor-lift on material conflicts; Авто-нормирай refuses material_conflicts.
+DECISION_LOGIC = "kind-v5"
 
 
 async def lookup(

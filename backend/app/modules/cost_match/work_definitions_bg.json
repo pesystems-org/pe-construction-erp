@@ -13,7 +13,7 @@
    "id": "roof_ridge_cap",
    "object_patterns": [
     "\\bкапа[кц]\\w*\\s*(?:(?:по|на|за)\\s*|[-–]\\s*)?бил\\w*",
-    "\\b(?:завършв\\w*\\s+)?елемент\\w*\\s+по\\s+бил\\w*|\\bбилн\\w*\\s+(?:елемент\\w*|капак\\w*|керемид\\w*|ръб\\w*)"
+    "\\b(?:завършв\\w*\\s+)?елемент\\w*\\s+по\\s+бил\\w*|\\bбил(?:ен|н\\w*)\\s+(?:елемент\\w*|капак\\w*|керемид\\w*|ръб\\w*)"
    ],
    "notation": []
   },
@@ -65,9 +65,33 @@
   {
    "id": "earthing",
    "object_patterns": [
-    "\\b(?:зазем\\w*|токоотвод\\w*|мълниезащит\\w*|мълниеприем\\w*|громоотвод\\w*|прът\\w*)"
+    "\\b(?:зазем\\w*|токоотвод\\w*|мълниезащит\\w*|мълниеприем\\w*|громоотвод\\w*|прът\\w*)",
+    "\\bизравняван\\w*\\s+на\\s+потенциал\\w*",
+    "\\balmgsi\\b"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "strip",
+     "pattern": "\\bшин\\w*"
+    },
+    {
+     "id": "rod",
+     "pattern": "\\bкол(?:а|ове|овете)?\\b"
+    },
+    {
+     "id": "lightning_rod",
+     "pattern": "\\bмълниеприем\\w*|\\bгръмоотвод\\w*|\\bгромоотвод\\w*"
+    },
+    {
+     "id": "down_conductor",
+     "pattern": "\\bтокоотвод\\w*|\\balmgsi\\b"
+    },
+    {
+     "id": "equalization",
+     "pattern": "\\bизравняван\\w*\\s+на\\s+потенциал\\w*"
+    }
+   ]
   },
   {
    "id": "niche",
@@ -93,7 +117,8 @@
   {
    "id": "network_switch",
    "object_patterns": [
-    "\\bсуич\\w*"
+    "\\bсуич\\w*",
+    "\\bкомутатор\\w*"
    ],
    "notation": [
     {
@@ -131,9 +156,18 @@
    ]
   },
   {
+   "id": "recorder",
+   "object_patterns": [
+    "\\b(?:видео)?рекордер\\w*",
+    "\\b[nd]vr\\b"
+   ],
+   "notation": []
+  },
+  {
    "id": "storage_drive",
    "object_patterns": [
-    "\\bтвърд\\w*\\s+диск\\w*"
+    "\\bтвърд\\w*\\s+диск\\w*",
+    "\\b(?:hdd|ssd)\\b"
    ],
    "notation": [
     {
@@ -179,9 +213,34 @@
   {
    "id": "fire_detector",
    "object_patterns": [
-    "\\bпожароизвестител\\w*"
+    "\\bпожароизвестител\\w*",
+    "\\b(?:оптично[-\\s]?)?(?:дим\\w*|топлин\\w*|температур\\w*|пламъч\\w*)\\s+(?:\\w+\\s+){0,2}детектор\\w*",
+    "\\bбутон\\w*\\s+за\\s+ръчно\\s+известяване",
+    "\\bръчен\\w*\\s+пожароизвестител\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "call_point",
+     "pattern": "\\bбутон\\w*|\\bръч\\w*\\s+пожароизвестител\\w*|\\bпожароизвестител\\w*\\s+ръч\\w*"
+    },
+    {
+     "id": "smoke",
+     "pattern": "\\bдим\\w*"
+    },
+    {
+     "id": "heat",
+     "pattern": "\\bтоплин\\w*|\\bтермич\\w*|\\bтемператур\\w*"
+    },
+    {
+     "id": "central",
+     "pattern": "\\bцентрал\\w*"
+    },
+    {
+     "id": "siren",
+     "pattern": "\\bсирен\\w*"
+    }
+   ]
   },
   {
    "id": "sounder",
@@ -193,7 +252,8 @@
   {
    "id": "lightning_terminal",
    "object_patterns": [
-    "\\bмълниеприемник\\w*"
+    "\\bмълниеприемник\\w*",
+    "\\bактивн\\w*\\s+глав\\w*"
    ],
    "notation": []
   },
@@ -272,7 +332,18 @@
     "\\bпуск\\b.*\\b(?:наладк\\w*|настро[ий]к\\w*)",
     "\\b\\d+\\s*[-–]?\\s*часов\\w*\\s+(?:ефективн\\w*\\s+)?проб\\w*|\\bефективн\\w*\\s+проб\\w*|\\bпусково-наладъчн\\w*\\s+работ\\w*|\\bхидравличн\\w*\\s+проб\\w*|\\bпроб\\w*\\s+на\\s+наляган\\w*|\\bизпитван\\w*\\s+на\\s+наляган\\w*|\\bкомплексн\\w*\\s+изпитани\\w*|\\bизпитани\\w*\\s+на\\s+\\w*инсталаци\\w*|\\bпроб\\w*\\s+на\\s+\\w*инсталаци\\w*|\\bпривеждане\\w*\\s+в\\s+работн\\w*\\s+състояние"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "trial",
+     "pattern": "\\b72\\s*-?\\s*часов\\w*|\\bединн\\w*\\s+изпитван\\w*"
+    },
+    {
+     "id": "start_up",
+     "pattern": "\\bпуск\\w*|\\bналад\\w*|\\bнастро[йи]к\\w*"
+    }
+   ],
+   "kind_mode": "first"
   },
   {
    "id": "drain_grate",
@@ -288,7 +359,7 @@
     "\\bотводнител\\w*\\s+канал\\w*",
     "\\b(?:отточн\\w*|оттоц\\w+|улук\\w*\\s+за\\s+оттичан\\w*|дренажн\\w*\\s+улук\\w*|линеен\\w*\\s+отточник\\w*)",
     "\\bлинеен\\w*\\s+отводнител\\w*",
-    "\\bотводнител\\w*"
+    "\\bотводнител\\w*\\b(?!\\s+(?:\\S+\\s+){0,2}тръб)"
    ],
    "notation": []
   },
@@ -302,7 +373,7 @@
   {
    "id": "bracket",
    "object_patterns": [
-    "\\bконзол\\w*"
+    "\\bконзол(?!н\\w|ен\\b)\\w*"
    ],
    "notation": []
   },
@@ -321,17 +392,74 @@
    "notation": []
   },
   {
+   "id": "pole_arm",
+   "object_patterns": [
+    "\\b(?:единичн\\w*\\s+|дво[ий]н\\w*\\s+|тро[ий]н\\w*\\s+|четворн\\w*\\s+|петорн\\w*\\s+)?рогатк\\w*"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "single",
+     "pattern": "\\bединичн\\w*"
+    },
+    {
+     "id": "double",
+     "pattern": "\\bдво[йи]н\\w*"
+    },
+    {
+     "id": "triple",
+     "pattern": "\\bтро[йи]н\\w*"
+    },
+    {
+     "id": "quad",
+     "pattern": "\\bчетворн\\w*"
+    },
+    {
+     "id": "five",
+     "pattern": "\\bпеторн\\w*"
+    }
+   ]
+  },
+  {
    "id": "pole",
    "object_patterns": [
     "\\b(?:наклон\\w*\\s+)?(?:стоманобетон\\w*|стоманотръб\\w*|бетон\\w*|железобетон\\w*|дървен\\w*|метал\\w*)?\\s*стълб(?:ове|овете|ът|че|чета|чето)?\\b",
     "\\bнцг(?:-?\\d+)?\\b",
     "\\bкук\\w*\\s+с\\s+изолатор\\w*",
     "\\bизолатор\\w*\\s+н\\s*\\d+",
-    "\\bединичн\\w*\\s+рогатк\\w*",
     "\\bсрс[\\s\\-]*[уъ]?м\\s*\\d*",
-    "\\bмачт\\w*"
+    "\\bмачт\\w*",
+    "\\bпилон\\w*",
+    "\\bсбс\\b",
+    "\\bосветител\\w*\\s+стълб\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "lattice",
+     "pattern": "\\bсрс\\b|\\bстоманорешет\\w*"
+    },
+    {
+     "id": "concrete",
+     "pattern": "\\bстоманобетон\\w*|\\bжелезобетон\\w*|\\bнцг\\b|\\bсбс\\b"
+    },
+    {
+     "id": "wooden",
+     "pattern": "\\bдървен\\w*"
+    },
+    {
+     "id": "tubular",
+     "pattern": "\\bстоманотръб\\w*"
+    },
+    {
+     "id": "flag",
+     "pattern": "\\bпилон\\w*|\\bзнамен\\w*"
+    },
+    {
+     "id": "mast",
+     "pattern": "\\bмачт\\w*"
+    }
+   ]
   },
   {
    "id": "steel_structure",
@@ -339,7 +467,9 @@
     "\\b(?:дребн\\w*\\s+)?(?:стоманен\\w*|металн\\w*)\\s+конструкц\\w*",
     "\\bметалоконструкц\\w*",
     "\\b(?:вертик\\w*\\s+)?простр\\w*\\.?\\s*укрепван\\w*",
-    "\\bконструкц\\w*\\s+от\\s+(?:стоман\\w*|метал\\w*)"
+    "\\bконструкц\\w*\\s+от\\s+(?:стоман\\w*|метал\\w*)",
+    "\\bметалн\\w*\\s+(?:сто[ий]к\\w*|контрукц\\w*)",
+    "\\bстоманен\\w*\\s+опор\\w*"
    ],
    "notation": []
   },
@@ -367,7 +497,13 @@
     "\\bобръщан\\w*(?:\\s*/[^/]+/)?[\\s\\)]+(?:на\\s+)?врат\\w*",
     "\\bобръщан\\w*(?:\\s*/[^/]+/)?[\\s\\)]+(?:на\\s+)?витрин\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "reveal",
+     "pattern": "\\bобръщан\\w*"
+    }
+   ]
   },
   {
    "id": "formwork",
@@ -441,7 +577,8 @@
    "id": "branch_connection",
    "object_patterns": [
     "\\b(?:сградн\\w*|водопроводн\\w*|канализационн\\w*|кварталн\\w*)\\s+отклонен\\w*|\\bсво\\b|\\bксо\\b|\\bотклонен\\w*\\s+(?:от|за|на|към)\\s+(?:чугунен\\w*|стоманен\\w*|пвц\\w*|pvc\\w*|полиетилен\\w*|ре\\w*|pe\\w*)\\s+тръб",
-    "\\bседлов\\w*\\s+(?:отклонен\\w*|връзк\\w*)"
+    "\\bседлов\\w*\\s+(?:отклонен\\w*|връзк\\w*)",
+    "\\bседл[оа]\\b"
    ],
    "notation": []
   },
@@ -491,6 +628,12 @@
       ]
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "masonry",
+     "pattern": "\\bзид\\w*|\\bобзижд\\w*|\\bиззижд\\w*"
+    }
    ]
   },
   {
@@ -519,13 +662,28 @@
   {
    "id": "paint",
    "object_patterns": [
-    "\\b(?:латекс\\w*|боя\\b|боядис\\w*)",
+    "\\b(?:латекс\\w*|боя\\b|боядис(?!ан(?!е))\\w*)",
     "\\b(?:акрилн\\w*|епоксидн\\w*|полиуретанов\\w*|полимерн\\w*|латексн\\w*)\\s+покрити\\w*",
-    "\\bимпрегн\\w*",
+    "\\bимпрегн(?!иран(?!е))\\w*",
     "\\b(?:изрисуван\\w*|рисуван\\w*)\\s+с\\s+бо[яи]",
-    "\\bбо[яи]\\b"
+    "\\bбо[яи]\\b",
+    "\\bзащитн\\w*\\s+(?:[\\w-]+\\s+){0,3}покрити\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "paint",
+     "pattern": "\\bбо[яи]\\b|\\bбоядис\\w*|\\bлатекс\\w*"
+    },
+    {
+     "id": "coating",
+     "pattern": "(?s)^(?!.*(?:латекс|\\bбо[яи]\\b|боядис)).*\\bпокрити\\w*"
+    },
+    {
+     "id": "impregnation",
+     "pattern": "\\bимпрегн\\w*"
+    }
+   ]
   },
   {
    "id": "concrete_floor",
@@ -751,6 +909,10 @@
       ]
      ]
     }
+   ],
+   "one_work_with": [
+    "flooring",
+    "foundation"
    ]
   },
   {
@@ -787,7 +949,9 @@
   {
    "id": "testing",
    "object_patterns": [
-    "\\b(?:измерване\\w*|замерване\\w*|тест\\w*|настро[ий]к\\w*|наладк\\w*|пуско\\s*[-–]?\\s*налад\\w*)"
+    "\\b(?:измерван\\w*|замерван\\w*|тест\\w*|настро[ий]к\\w*|наладк\\w*|пуско\\w*\\s*[-–]?\\s*налад\\w*)",
+    "\\bпротокол\\w*\\s+от\\b",
+    "\\bиздаване\\s+на\\s+протокол\\w*"
    ],
    "notation": []
   },
@@ -816,7 +980,8 @@
   {
    "id": "connector",
    "object_patterns": [
-    "\\bсъединител\\w*"
+    "\\bсъединител\\w*",
+    "\\bконектор\\w*"
    ],
    "notation": []
   },
@@ -875,6 +1040,20 @@
      "fields": [
       "diameter"
      ]
+    }
+   ],
+   "kinds": [
+    {
+     "id": "round",
+     "pattern": "\\bкръг\\w*|\\bспиро\\w*|\\bспирал\\w*"
+    },
+    {
+     "id": "rect",
+     "pattern": "\\bправоъгъл\\w*"
+    },
+    {
+     "id": "flex",
+     "pattern": "\\bгъвк[аъ]в\\w*"
     }
    ]
   },
@@ -942,9 +1121,12 @@
     "\\bсажен\\w*",
     "\\b[A-Z][a-z]{3,}\\s+(?:х\\s+)?(?:[a-z]{3,}|[x×]\\s+[a-z]{3,}|['‘’\"«»]?[A-Za-z'‘’\"«»\\s]{3,}['‘’\"«»]?)(?:[\\w'.,\\s\\-/]{0,35})(?:[-–—]\\s*с\\b|h\\s*=\\s*\\d|palla|fusto|stem\\s*\\d|cone\\b|\\d+\\s*/\\s*\\d+\\s*(?:см|cm))",
     "\\bзатревяван\\w*",
-    "\\b(?:abies|acer|buxus|forsythia|lavandula|magnolia|prunus|wisteria|calamagrostis|berberis|hydrangea|spiraea|lysimachia|festuca|andropogon|liriodendron|miscanthus|phalaris|photinia|juniperus|elaeagnus|euonymus|viburnum|actinidia|parthenocissus|crataegus|liquidambar|catalpa|callistemon|pinus|picea|thuja|taxus|salix|betula|quercus|tilia|fraxinus|populus|alnus|carpinus|corylus|robinia|sorbus|malus|pyrus|aesculus|juglans|platanus|celtis|gleditsia|koelreuteria|paulownia|ailanthus|zelkova|ostrya|morus|cerus|cedrus|larix|pseudotsuga|abies|araucaria|cryptomeria|sequoia|metasequoia|ginkgo|cycas|chamaecyparis|cupressus|juniper|thuja|platycladus|calocedrus|austrocedrus|fitzroya|forsythia|syringa|philadelphus|weigela|deutzia|kerria|potentilla|hibiscus|hibiskus|rosa|rhododendron|azalea|kalmia|pieris|enkianthus|calluna|erica|vaccinium|gaultheria|pernettya|mahonia|nandina|pachysandra|ruscus|sarcococca|daphne|skimmia|choisya|olearia|pittosporum|phillyrea|osmanthus|ligustrum|lonicera|symphoricarpos|rhamnus|hippophae|tamarix|hypericum|ribes|cotoneaster|pyracantha|chaenomeles|cotoneaster|laurocerasus|ornamental|cupressocyparis|leylandii|albizia|julibrissin|lagerstroemia|indica|леиланд\\w*|албици\\w*|люляк\\w*)\\s+(?:[x×]\\s*|[a-z]{2,}|\\'[a-zA-Z\\s\\'’]{2,}\\'|[‘’\\\"][a-zA-Z\\s\\'’\"]{2,}[‘’\"])"
+    "\\b(?:abies|acer|buxus|forsythia|lavandula|magnolia|prunus|wisteria|calamagrostis|berberis|hydrangea|spiraea|lysimachia|festuca|andropogon|liriodendron|miscanthus|phalaris|photinia|juniperus|elaeagnus|euonymus|viburnum|actinidia|parthenocissus|crataegus|liquidambar|catalpa|callistemon|pinus|picea|thuja|taxus|salix|betula|quercus|tilia|fraxinus|populus|alnus|carpinus|corylus|robinia|sorbus|malus|pyrus|aesculus|juglans|platanus|celtis|gleditsia|koelreuteria|paulownia|ailanthus|zelkova|ostrya|morus|cerus|cedrus|larix|pseudotsuga|abies|araucaria|cryptomeria|sequoia|metasequoia|ginkgo|cycas|chamaecyparis|cupressus|juniper|thuja|platycladus|calocedrus|austrocedrus|fitzroya|forsythia|syringa|philadelphus|weigela|deutzia|kerria|potentilla|hibiscus|hibiskus|rosa|rhododendron|azalea|kalmia|pieris|enkianthus|calluna|erica|vaccinium|gaultheria|pernettya|mahonia|nandina|pachysandra|ruscus|sarcococca|daphne|skimmia|choisya|olearia|pittosporum|phillyrea|osmanthus|ligustrum|lonicera|symphoricarpos|rhamnus|hippophae|tamarix|hypericum|ribes|cotoneaster|pyracantha|chaenomeles|cotoneaster|laurocerasus|ornamental|cupressocyparis|leylandii|albizia|julibrissin|lagerstroemia|indica|леиланд\\w*|албици\\w*|люляк\\w*)\\s+(?:[x×]\\s*|[a-z]{2,}|\\'[a-zA-Z\\s\\'’]{2,}\\'|[‘’\\\"][a-zA-Z\\s\\'’\"]{2,}[‘’\"])",
+    "\\b(?:aucuba|buddleja|carex|cerastium|cercis|cornus|cotinus|liquidamber|pennisetum|perovskia|physocarpus|senecio|hedera|vinca|hosta|stipa|salvia|sedum|thymus|santolina|nepeta|echinacea|rudbeckia|geranium|heuchera|bergenia|hemerocallis|ilex|ligustrum|pyracantha|spirea|sambucus|corylus|amelanchier|euphorbia|verbena|gaura|agapanthus|imperata|panicum|molinia|deschampsia|sesleria|luzula|pachysandra|ajuga|lamium|waldsteinia|epimedium)\\s+(?:[x×]\\s*)?[a-z]{3,}",
+    "\\b(?:кипарис\\w*|чемшир\\w*|ту[яи]\\b|лавандул\\w*|жив\\w*\\s+плет\\w*|иглолистн\\w*|широколистн\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "name_mode": "species"
   },
   {
    "id": "street_furniture",
@@ -953,7 +1135,18 @@
     "\\b(?:кош\\w*\\s+за\\s+смет|пергол\\w*|барак\\w*|компостер\\w*|оранжери\\w*)",
     "\\bсто[ий]к\\w*\\s+за\\s+велосипед\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "pergola",
+     "pattern": "\\bпергол\\w*"
+    },
+    {
+     "id": "bench",
+     "pattern": "\\bпе[йи]к\\w*|\\bпе[йи]чет\\w*"
+    }
+   ],
+   "kind_mode": "first"
   },
   {
    "id": "fertilizer",
@@ -969,7 +1162,21 @@
    "object_patterns": [
     "\\b(?:умивалн\\w*|мивк\\w*|умивалня\\w*|мазнино\\w*(?:уловител|задържател))"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "basin",
+     "pattern": "\\bумивалник\\w*|\\bумивалниц\\w*|\\bмивк\\w*"
+    },
+    {
+     "id": "grease_trap",
+     "pattern": "\\bмазнино\\w*"
+    },
+    {
+     "id": "washroom",
+     "pattern": "\\bумивалн(?:я|ята|и|ите)\\b"
+    }
+   ]
   },
   {
    "id": "heat_exchanger",
@@ -1041,8 +1248,8 @@
    "id": "fitting",
    "object_patterns": [
     "\\b(?:месингов\\w*|поцинкован\\w*|никелиран\\w*|хромиран\\w*)\\s+(?:и\\s+\\w+\\s+)?фитинг\\w*",
-    "\\bфитинг\\w*\\s+(?:месингов\\w*|поцинкован\\w*)",
-    "\\bфасонн\\w*\\s+част\\w*"
+    "\\bфасонн\\w*\\s+част\\w*",
+    "\\bфитинг\\w*(?![^.]*\\b(?:колян\\w*|колен\\w*|тро[ий]ни[кц]\\w*|редук\\w*|редуц\\w*|намалител\\w*|муф\\w*|преход\\w*|нипел\\w*|тап[аи]\\b|холенд[еъ]р\\w*|адаптор\\w*))"
    ],
    "notation": []
   },
@@ -1131,7 +1338,17 @@
     "\\bпопивн\\w*",
     "\\bдренаж\\w*\\s+геокомпозит\\w*|\\bгеокомпозит\\w*\\s+дренаж\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "prism",
+     "pattern": "\\bпризм\\w*"
+    },
+    {
+     "id": "geocomposite",
+     "pattern": "\\bгеокомпозит\\w*"
+    }
+   ]
   },
   {
    "id": "fastener",
@@ -1153,22 +1370,87 @@
       "pack"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "clamp",
+     "pattern": "\\bскоб\\w*"
+    },
+    {
+     "id": "anchor",
+     "pattern": "\\bанкер\\w*"
+    },
+    {
+     "id": "bolt",
+     "pattern": "\\bболт\\w*"
+    },
+    {
+     "id": "dowel",
+     "pattern": "\\bдюбел\\w*"
+    },
+    {
+     "id": "screw",
+     "pattern": "\\bвинт\\w*|\\bсаморез\\w*"
+    },
+    {
+     "id": "washer",
+     "pattern": "\\bшаиб\\w*"
+    },
+    {
+     "id": "nut",
+     "pattern": "\\bгаик\\w*"
+    },
+    {
+     "id": "stud",
+     "pattern": "\\bшпилк\\w*"
+    }
    ]
+  },
+  {
+   "id": "control_panel",
+   "object_patterns": [
+    "\\bконтролен\\w*\\s+панел\\w*"
+   ],
+   "notation": []
   },
   {
    "id": "control",
    "object_patterns": [
     "\\b(?:управление|контролер\\w*|термостат\\w*|регулатор\\w*|програматор\\w*)",
-    "\\b(?:релеен\\w*|адресируем\\w*|команден\\w*|входноизходн\\w*)\\s+модул\\w*"
+    "\\b(?:релеен\\w*|адресируем\\w*|команден\\w*|входноизходн\\w*)\\s+модул\\w*",
+    "\\bтермоглав\\w*"
    ],
    "notation": []
   },
   {
    "id": "sensor",
    "object_patterns": [
-    "\\b(?:датчи[кц]\\w*|сензор\\w*|фотоелемент\\w*|фотоклетк\\w*|фотоклетъч\\w*|фотосензор\\w*)"
+    "\\b(?:датчи[кц]\\w*|сензор\\w*|фотоелемент\\w*|фотоклетк\\w*|фотоклетъч\\w*|фотосензор\\w*)",
+    "\\bдетектор\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "motion",
+     "pattern": "\\bдвижени\\w*|\\bприсъств\\w*|\\bpir\\b"
+    },
+    {
+     "id": "temperature",
+     "pattern": "\\bтемператур\\w*"
+    },
+    {
+     "id": "level",
+     "pattern": "\\bниво\\w*"
+    },
+    {
+     "id": "pressure",
+     "pattern": "\\bналяган\\w*"
+    },
+    {
+     "id": "light",
+     "pattern": "\\bфото\\w*|\\bосветеност\\w*"
+    }
+   ]
   },
   {
    "id": "dewatering",
@@ -1180,14 +1462,15 @@
   {
    "id": "air_valve",
    "object_patterns": [
-    "\\b(?:въздушник\\w*|(?:конусн\\w*\\s+)?смукател\\w*)"
+    "\\b(?:въздушник\\w*|(?:конусн\\w*\\s+)?смукател\\w*)",
+    "\\bвъздушниц\\w*"
    ],
    "notation": []
   },
   {
    "id": "valve",
    "object_patterns": [
-    "\\b(?:(?:спирател\\w*|сферичн\\w*|бълочн\\w*|месингов\\w*|чугунен\\w*)\\s+)?(?:кран\\w*|вентил(?:и|ите|ът|а)?\\b|клапан\\w*|задвижк\\w*)|\\b(?:ск|тск|пх|вк)\\b",
+    "\\b(?:(?:спирател\\w*|сферичн\\w*|бълочн\\w*|месингов\\w*|чугунен\\w*)\\s+)?(?:кран\\w*|вентил(?:и|ите|ът|а)?\\b|клапан\\w*|задвижк\\w*)|\\b(?:ск|тск|вк)\\b",
     "\\b(?:предпазн\\w*|обезопасителн\\w*)\\s+груп\\w*",
     "\\bмагнетвентил\\w*|\\bпредпазен\\w*\\s+баланс\\w*|\\bбаланс\\w*\\s+вентил\\w*|\\bбаланс\\w*\\s+\\d+\\s*bar"
    ],
@@ -1204,6 +1487,60 @@
       "ports"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "curb_stop",
+     "pattern": "\\bтск\\b|\\bтротоар\\w*\\s+(?:спирател\\w*\\s+)?(?:кран\\w*|ск\\b)|\\bшиш\\w*|\\bгърне\\w*|\\bудължител\\w*"
+    },
+    {
+     "id": "shutoff",
+     "pattern": "\\bспирател\\w*|\\bспир\\.?\\s*кран\\w*|\\bск\\b|\\bсферич\\w*|\\bшибър\\w*|\\bзадвижк\\w*"
+    },
+    {
+     "id": "check",
+     "pattern": "\\b(?:възвратн|обратн)\\w*\\s+(?:клап|вентил)\\w*"
+    },
+    {
+     "id": "balancing",
+     "pattern": "\\bбаланс\\w*"
+    },
+    {
+     "id": "solenoid",
+     "pattern": "\\bмагнет\\s*вентил\\w*|\\bелектромагнит\\w*"
+    },
+    {
+     "id": "safety",
+     "pattern": "\\bпредпаз\\w*\\s+(?:клапан|вентил|груп)\\w*|\\b(?:клапан|вентил)\\w*\\s+предпаз\\w*|\\bобезопасител\\w*"
+    },
+    {
+     "id": "air",
+     "pattern": "\\bвъздушни[кц]\\w*|\\bобезвъздушител\\w*"
+    },
+    {
+     "id": "tap",
+     "pattern": "\\bканелк\\w*|\\bградинск\\w*\\s+(?:кран|вентил)\\w*|\\bкран\\w*\\s+за\\s+полив\\w*"
+    },
+    {
+     "id": "float",
+     "pattern": "\\bпоплав\\w*"
+    },
+    {
+     "id": "fire_hose",
+     "pattern": "\\bпожар\\w*\\s+кран\\w*|\\bпк\\b"
+    },
+    {
+     "id": "vk",
+     "pattern": "\\bвк\\b"
+    },
+    {
+     "id": "radiator",
+     "pattern": "\\bрадиатор\\w*|\\bтермостат\\w*"
+    },
+    {
+     "id": "reducing",
+     "pattern": "\\bредуцир\\w*|\\bредуц\\w*\\s+вентил\\w*"
+    }
    ]
   },
   {
@@ -1214,7 +1551,8 @@
     "\\bбарбакан\\w*",
     "\\bsn\\s*[-–]?\\s*(?:4|8|10|16|20)\\b",
     "\\b(?:dn|od)/(?:dn|od)\\s*\\d+",
-    "\\bвик\\s+пакет\\w*"
+    "\\bвик\\s+пакет\\w*",
+    "\\bкабелн\\w*\\s+тръб\\w*"
    ],
    "notation": [
     {
@@ -1242,7 +1580,27 @@
       "sn"
      ]
     }
-   ]
+   ],
+   "kinds": [
+    {
+     "id": "tie_in",
+     "pattern": "\\bвръзк\\w*"
+    },
+    {
+     "id": "weep",
+     "pattern": "\\bбарбакан\\w*"
+    },
+    {
+     "id": "corrugated",
+     "pattern": "\\bгофр\\w*|\\bтръб\\w*\\s+(?:(?!с\\b)[^\\s,;]+\\s+){0,3}\\(?гофр\\w*"
+    },
+    {
+     "id": "run",
+     "pattern": "\\bтръб(?!н)\\w*|\\bтръбн\\w*\\s+мреж\\w*|\\bтръбопровод\\w*|\\bводопровод\\w*|\\bканализац\\w*"
+    }
+   ],
+   "default_kind": "run",
+   "kind_mode": "first"
   },
   {
    "id": "elbow",
@@ -1255,7 +1613,8 @@
    "id": "tee",
    "object_patterns": [
     "\\bтро[ий]ник\\w*",
-    "\\bт\\s+\\d+\\s*[/хx]\\s*\\d*\\s*(?:ре|pe)\\b"
+    "\\bт\\s+\\d+\\s*[/хx]\\s*\\d*\\s*(?:ре|pe)\\b",
+    "\\bразклонител\\w*\\s+(?:pvc|пвц|рвс|pp|пп|ре|pe|kg)\\b"
    ],
    "notation": []
   },
@@ -1267,7 +1626,61 @@
     "\\b(?:опашк\\w*\\s+свинск|свинск\\w*\\s+опашк\\w*)",
     "\\bхидроизолиращ\\w*\\s+връзк\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "sleeve",
+     "pattern": "\\bмуф\\w*"
+    },
+    {
+     "id": "flange",
+     "pattern": "\\bфлан(?:ец|ц)\\w*"
+    },
+    {
+     "id": "stub_end",
+     "pattern": "\\bфланшов\\w*\\s+накраиник\\w*|\\bпредфланшов\\w*|\\bпфв\\b"
+    },
+    {
+     "id": "flange_adapter",
+     "pattern": "\\bфланшов\\w*\\s+адаптор\\w*|\\bуад\\b"
+    },
+    {
+     "id": "adapter",
+     "pattern": "\\bадаптор\\w*"
+    },
+    {
+     "id": "plug",
+     "pattern": "\\bтап(?:а|и|ата|ите)\\b|\\bкапачк\\w*"
+    },
+    {
+     "id": "nipple",
+     "pattern": "\\bнипел\\w*"
+    },
+    {
+     "id": "union",
+     "pattern": "\\bхоленд[еъ]р\\w*"
+    },
+    {
+     "id": "gibault",
+     "pattern": "\\bжибо\\b"
+    },
+    {
+     "id": "connector",
+     "pattern": "\\bкуплунг\\w*|\\bкуплонг\\w*|\\bконектор\\w*"
+    },
+    {
+     "id": "dismantling_joint",
+     "pattern": "\\bдемонтажн\\w*\\s+връзк\\w*"
+    },
+    {
+     "id": "tee",
+     "pattern": "\\bтетк\\w*"
+    },
+    {
+     "id": "sight_glass",
+     "pattern": "\\bвизьор\\w*"
+    }
+   ]
   },
   {
    "id": "reducer",
@@ -1275,7 +1688,13 @@
     "\\b(?:реду[кц](?!тив|ир)\\w*|преходник\\w*|намалител(?!н)\\w*|преход(?:и|ът|а)?\\b|преход(?:ен|на|но|ни)\\s+(?:елемент\\w*|муф\\w*|част\\w*|фитинг\\w*))",
     "\\b(?:редуктив\\w*|редуцир\\w*|намалителн\\w*)\\b(?!\\s+(?:\\w+\\s+)?(?:тро[ий]ник\\w*|колян\\w*|колен\\w*|муф\\w*|връзк\\w*|кръстов\\w*|съединен\\w*|фланец\\w*|тап\\w*|крив\\w*))"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "reducer",
+     "pattern": "(?<![тt]-)\\bпреход\\w*|\\bнамалител\\w*|\\bредук\\w*|\\bредуц\\w*"
+    }
+   ]
   },
   {
    "id": "collector",
@@ -1299,13 +1718,65 @@
    ]
   },
   {
+   "id": "wc_frame",
+   "object_patterns": [
+    "\\bструктур\\w*\\s+за\\s+(?:тоалетн\\w*|писоар\\w*|биде\\w*)",
+    "\\bструктур\\w*\\s+за\\s+(?:вграждане\\s+на\\s+)?(?:\\w+\\s+)?(?:тоалетн\\w*|писоар\\w*|биде\\w*)"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "toilet",
+     "pattern": "\\bтоалетн\\w*"
+    },
+    {
+     "id": "urinal",
+     "pattern": "\\bписоар\\w*"
+    },
+    {
+     "id": "bidet",
+     "pattern": "\\bбиде\\w*"
+    }
+   ]
+  },
+  {
+   "id": "cistern",
+   "object_patterns": [
+    "\\b(?:тоалетн\\w*|промивн\\w*|вграден\\w*)\\s+казанч\\w*"
+   ],
+   "notation": []
+  },
+  {
    "id": "toilet",
    "object_patterns": [
     "\\b(?:тоалетн\\w*\\s+чин\\w*|моноблок\\w*|биде\\w*|писоар\\w*|пикоан\\w*|клекал\\w*|тоалетн\\w*\\s+седал\\w*)",
     "\\bклозетн\\w*",
-    "\\bхимическ\\w*\\s+тоалетн\\w*"
+    "\\bхимическ\\w*\\s+тоалетн\\w*",
+    "\\bклякал\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "bowl",
+     "pattern": "\\bтоалетн\\w*\\s+чин\\w*|\\bклозет\\w*|\\bмоноблок\\w*|\\bтоалетн\\w*\\s+седал(?:о|а|ото|ата)\\b"
+    },
+    {
+     "id": "squat",
+     "pattern": "\\bклекал\\w*|\\bклякал\\w*"
+    },
+    {
+     "id": "urinal",
+     "pattern": "\\bписоар\\w*|\\bпикоа\\w*"
+    },
+    {
+     "id": "bidet",
+     "pattern": "\\bбиде\\w*"
+    },
+    {
+     "id": "chemical",
+     "pattern": "\\bхимическ\\w*"
+    }
+   ]
   },
   {
    "id": "basin",
@@ -1420,11 +1891,49 @@
    ]
   },
   {
+   "id": "door_hardware",
+   "object_patterns": [
+    "\\bдръжк\\w*(?=[^.;]*\\bврат)",
+    "\\bбрав\\w*",
+    "\\bпуш\\s*бар\\w*",
+    "\\bантипаник\\w*"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "panic_bar",
+     "pattern": "\\bпуш\\s*бар\\w*|\\bантипаник\\w*|\\bпаник\\w*|\\bщанг\\w*"
+    },
+    {
+     "id": "handle",
+     "pattern": "(?s)^(?!.*(?:пуш\\s*бар|паник|щанг)).*\\bдръжк\\w*"
+    },
+    {
+     "id": "lock",
+     "pattern": "\\bбрав\\w*"
+    }
+   ]
+  },
+  {
    "id": "door",
    "object_patterns": [
     "\\b(?:врат\\w*|входна\\s+врат\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "leaf",
+     "pattern": "\\bврат(?:а|и|ата|ите)\\b"
+    },
+    {
+     "id": "hatch",
+     "pattern": "\\bвратич\\w*|\\bревизион\\w*\\s+врат\\w*|\\bкапандур\\w*"
+    },
+    {
+     "id": "french",
+     "pattern": "\\bвратопрозор\\w*"
+    }
+   ]
   },
   {
    "id": "elevator",
@@ -1438,12 +1947,22 @@
    "object_patterns": [
     "\\b(?:дограма\\w*|прозор\\w*|витрин\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "window",
+     "pattern": "\\bдограм\\w*|\\bпрозор\\w*"
+    },
+    {
+     "id": "showcase",
+     "pattern": "\\bвитрин\\w*"
+    }
+   ]
   },
   {
    "id": "drywall",
    "object_patterns": [
-    "\\bгипс[\\s\\-]*(?:картон\\w*|фазер\\w*|влакн\\w*)",
+    "\\bгипсо?[\\s\\-]*(?:картон\\w*|фазер\\w*|влакн\\w*)",
     "\\bкуфар\\w*\\s+от\\s+гипс\\w*|\\bгипс\\w*\\s+куфар\\w*"
    ],
    "notation": []
@@ -1460,9 +1979,21 @@
    "object_patterns": [
     "\\b(?:окачен\\w*|подвесен\\w*|суспенд\\w*)(?:\\s+\\S+){0,3}\\s+таван\\w*",
     "\\bтаван\\w*\\s+(?:от|с)\\s+(?:гипс[\\s\\-]*картон|гипс\\w*\\s*фазер|гипсофазер|плоскост\\w*|фазер\\w*)",
-    "\\bрастере?н\\w*\\s+таван\\w*"
+    "\\bрастере?н\\w*\\s+таван\\w*",
+    "\\bтаван\\w*\\s+(?:\\w+\\s+){0,2}гипсо?[\\s\\-]*картон\\w*",
+    "\\bгипсо?[\\s\\-]*картон\\w*,?\\s+(?:\\w+\\s+){0,3}(?:на|по)\\s+таван\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "grid",
+     "pattern": "\\bрастер\\w*|\\bармстронг\\w*|\\bминералн\\w*\\s+пан\\w*|\\bминералн\\w*\\s+плоч\\w*"
+    },
+    {
+     "id": "plasterboard",
+     "pattern": "\\bгипсо?[\\s-]*картон\\w*"
+    }
+   ]
   },
   {
    "id": "board",
@@ -1476,9 +2007,14 @@
   {
    "id": "cladding",
    "object_patterns": [
-    "\\b(?:(?:дъсчен\\w*|металн\\w*)\\s+)?обшивк\\w*|\\bоблицовк\\w*|\\bоблицовъчн\\w*(?:\\s+плоч\\w*)?|\\bрукванд\\w*|ruckwand"
+    "\\b(?:(?:дъсчен\\w*|металн\\w*)\\s+)?обшивк\\w*|\\bоблицовк\\w*|\\bоблицовъчн\\w*(?:\\s+плоч\\w*)?|\\bрукванд\\w*|ruckwand",
+    "\\bлампери\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "one_work_with": [
+    "tiling",
+    "drywall"
+   ]
   },
   {
    "id": "vapour_barrier",
@@ -1528,10 +2064,11 @@
   {
    "id": "insulation",
    "object_patterns": [
+    "\\bтръбн\\w*\\s+(?:топло)?изолац\\w*",
     "\\b(?:топлоизол(?!иран(?!е))\\w*|изолац\\w*|изолиране\\w*|eps\\b|xps\\b|минерале?н\\w*\\s+ват\\w*|ват\\w*\\s+минерале?н\\w*|полистирол\\w*)",
     "\\bтоплозолац\\w*",
     "\\bти\\s+по\\s+покрив\\w*",
-    "\\b(?:топлоизолиран\\w*|изолиран\\w*)\\b(?!\\s+(?:\\w+\\s+)?(?:съд\\w*|резервоар\\w*|тръб\\w*|тръбопровод\\w*|въздуховод\\w*|помп\\w*|бо[йи]лер\\w*|корпус\\w*|арматур\\w*|съоръжен\\w*|колектор\\w*|казан\\w*|икономайзер\\w*|канал\\w*))"
+    "\\b(?:топлоизолиран\\w*|изолиран\\w*)\\b(?!\\s+(?:\\w+\\s+)?(?:съд\\w*|резервоар\\w*|тръб\\w*|тръбопровод\\w*|въздуховод\\w*|помп\\w*|бо[йи]лер\\w*|корпус\\w*|арматур\\w*|съоръжен\\w*|колектор\\w*|казан\\w*|икономайзер\\w*|канал\\w*|проводни\\w*|almgsi\\w*|кабел\\w*))"
    ],
    "notation": [
     {
@@ -1540,6 +2077,16 @@
       "thick_cm"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "pipe_insulation",
+     "pattern": "(?s)^(?=.*(?:\\bтръб|изол\\w*\\s+(?:[^\\s,;]+\\s+){0,4}[фø∅]\\s?\\d{1,3}\\s?[xх]\\s?\\d{1,2}\\b)).*\\b(?:топло)?изол\\w*"
+    },
+    {
+     "id": "general",
+     "pattern": "(?s)^(?!.*(?:\\bтръб|изол\\w*\\s+(?:[^\\s,;]+\\s+){0,4}[фø∅]\\s?\\d{1,3}\\s?[xх]\\s?\\d{1,2}\\b)).*\\b(?:(?:топло)?изол\\w*|топлозол\\w*|xps\\b|eps\\b|ват\\w*|полистирол\\w*)"
+    }
    ]
   },
   {
@@ -1547,7 +2094,8 @@
    "object_patterns": [
     "\\b(?:хидроизола\\w*|хидроизолацион\\w*|битум\\w*\\s+мембран\\w*)",
     "\\bмембран\\w*",
-    "\\b(?:пу[\\s\\-]?|полиуретанов\\w*\\s+)?пян\\w*"
+    "\\b(?:пу[\\s\\-]?|полиуретанов\\w*\\s+)?пян\\w*",
+    "\\bизмазван\\w*\\s+с\\s+битум\\w*"
    ],
    "notation": [
     {
@@ -1580,10 +2128,24 @@
    "notation": []
   },
   {
+   "id": "overhead_line",
+   "object_patterns": [
+    "\\b(?:едно|дву|три|четири)проводн\\w*\\s+лини\\w*",
+    "\\bвъздушн\\w*\\s+(?:кабелн\\w*\\s+|електропроводн\\w*\\s+)?(?:лини\\w*|мреж\\w*)",
+    "\\bелектропровод(?:а|и|ът|ите)?\\b",
+    "\\bвел\\b",
+    "\\bвкл\\b"
+   ],
+   "notation": []
+  },
+  {
    "id": "cable",
    "object_patterns": [
-    "\\b(?:кабел\\w*(?!\\s+(?:разпределител\\w*\\s+)?шкаф)(?!\\s+канал)|проводни[кц]\\w*|савт\\w*|свт\\w*|вкл\\b|ас-\\d+\\b|пвв\\w*|тчп\\b|тр\\b|nyy\\b|nhxh\\w*|cyky\\b|h07v\\w*|utp\\b|ftp\\b|sftp\\b|rg6\\b|rg59\\b|пв-?а\\d*\\b|швпс\\b)|je-h\\w*|j-y\\w*|ohms?\\s*/\\s*km",
-    "\\b(?:ftp|utp|stp|sftp|cat\\s*\\d)\\s*\\d*[хx×]\\d*"
+    "\\b(?:кабел\\w*(?!\\s+(?:разпределител\\w*\\s+)?шкаф)(?!\\s+канал)|проводни[кц]\\w*|савт\\w*|свт\\w*|ас-\\d+\\b|пвв\\w*|тчп\\b|nyy\\b|nhxh\\w*|cyky\\b|h07v\\w*|utp\\b|ftp\\b|sftp\\b|rg6\\b|rg59\\b|пв-?а\\d*\\b|швпс\\b)|je-h\\w*|j-y\\w*|ohms?\\s*/\\s*km",
+    "\\b(?:ftp|utp|stp|sftp|cat\\s*\\d)\\s*\\d*[хx×]\\d*",
+    "\\b(?:\\d+\\s*[xх]\\s*)?(?:nayy|na2xy|na2xs\\w*|nyify|nym|nyy|n2xh\\w*|n2xy|liyy|licy|liycy|ysly|yslcy|h05v\\w*|h07[vr]\\w*)\\b",
+    "\\bуип\\b",
+    "^\\s*\\d+\\s*[xх]\\s*\\d+(?:[.,]\\d+)?\\s*(?:мм|mm)\\s*2\\b"
    ],
    "notation": [
     {
@@ -1599,13 +2161,64 @@
       "OPR3-000328"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "power",
+     "pattern": "\\bсвт\\w*|\\bсбт\\b|\\bnyy\\b|\\bcyky\\b"
+    },
+    {
+     "id": "power_al",
+     "pattern": "\\bсавт\\w*|\\bnayy\\b|\\bna2x\\w*"
+    },
+    {
+     "id": "data",
+     "pattern": "\\butp\\b|\\bftp\\b|\\bsftp\\b|\\bstp\\b|\\bcat\\s*\\.?\\s*\\d|\\bпач\\w*|\\bli2?ycy\\w*|\\brs-?\\s?485\\b"
+    },
+    {
+     "id": "coax",
+     "pattern": "\\brg\\s*-?\\d+|\\bкоаксиал\\w*"
+    },
+    {
+     "id": "fire",
+     "pattern": "\\bje-h\\w*|\\bj-y\\w*"
+    },
+    {
+     "id": "wire",
+     "pattern": "\\bпв-?а\\d*\\b|\\bпв\\b|(?:\\b|(?<=\\d[xх]))h07v\\w*"
+    },
+    {
+     "id": "flat",
+     "pattern": "\\bпвв\\w*|\\bnyify\\b"
+    },
+    {
+     "id": "flex",
+     "pattern": "\\bшвпс\\b|\\bh05vv\\w*"
+    },
+    {
+     "id": "optical",
+     "pattern": "\\bоптич\\w*"
+    },
+    {
+     "id": "control",
+     "pattern": "\\bli[yc]\\w*|\\bysl\\w*"
+    },
+    {
+     "id": "aerial",
+     "pattern": "\\bуип\\b|\\bусукан\\w*"
+    },
+    {
+     "id": "halogen_free",
+     "pattern": "\\bn2xh\\w*|\\bnhxh\\w*"
+    }
    ]
   },
   {
    "id": "panel",
    "object_patterns": [
     "\\b(?:табло\\w*|табл\\w*\\s+(?:по|за|с)\\s+(?:\\d+[- ]?фазн\\w*|схем\\w*)|горн\\w*\\s+табл\\w*|долн\\w*\\s+табл\\w*|разпределител\\w*\\s+табл\\w*|(?:кабел\\w*\\s+(?:разпределител\\w*\\s+)?)?шкаф\\w*|централ(?:а|ата|и|ите)\\b|грт\\w*|гтрт\\b|гтт\\b|шкд\\b|крш\\b)",
-    "\\b(?:електрическ\\w*|разпределителн\\w*)\\s+табл\\w*"
+    "\\b(?:електрическ\\w*|разпределителн\\w*)\\s+табл\\w*",
+    "\\bтабл(?:о|а|ото|ата)\\s+[\\w.\\-]{1,12},?\\s+по\\s+схем\\w*"
    ],
    "notation": [
     {
@@ -1614,12 +2227,37 @@
       "modules"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "board",
+     "pattern": "\\bтабл\\w*|\\bгрт\\w*|\\bгтт\\b|\\bгтрт\\b"
+    },
+    {
+     "id": "furniture",
+     "pattern": "\\bшкаф\\w*\\s+(?:за\\s+)?(?:мивк|кухн|дрех|обувк|документ)\\w*|\\bкухненск\\w*\\s+шкаф\\w*|\\bшкафч\\w*|\\bгардероб\\w*|\\bрак\\b"
+    },
+    {
+     "id": "central",
+     "pattern": "\\bцентрал(?:а|ата|и|ите)\\b"
+    },
+    {
+     "id": "krsh",
+     "pattern": "\\bкрш\\b"
+    },
+    {
+     "id": "shkd",
+     "pattern": "\\bшкд\\b"
+    }
    ]
   },
   {
    "id": "switchgear",
    "object_patterns": [
-    "\\b(?:прекъсвач\\w*|предпазител\\w*|контактор\\w*|електроапаратур\\w*)"
+    "\\b(?:прекъсвач\\w*|предпазител\\w*|контактор\\w*|електроапаратур\\w*)",
+    "\\bдефектнотоков\\w*\\s+защит\\w*",
+    "\\bдтз\\b",
+    "\\bреле\\b|\\bрелета\\b"
    ],
    "notation": [
     {
@@ -1637,9 +2275,23 @@
    ]
   },
   {
+   "id": "indicator_light",
+   "object_patterns": [
+    "\\bсветлин\\w*\\s+индикатор\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "led_strip",
+   "object_patterns": [
+    "\\b(?:лед|led)\\s+лент\\w*"
+   ],
+   "notation": []
+  },
+  {
    "id": "luminaire",
    "object_patterns": [
-    "\\b(?:осветител\\w*|ламп\\w*|плафон\\w*|прожектор\\w*|осв\\.?\\s*тял\\w*|аплик\\w*|светилник\\w*|люстр\\w*|полиле\\w*|крушк\\w*|лун\\w*)",
+    "\\b(?:осветител\\w*|ламп(?!ери)(?!ен\\b)\\w*|плафон\\w*|прожектор\\w*|осв\\.?\\s*тял\\w*|аплик(?!аци)\\w*|аплиц(?:и|ите)\\b|светилник\\w*|люстр\\w*|полиле\\w*|крушк\\w*|лун\\w*)",
     "\\b(?:осветителн\\w*|светлин\\w*|led|светодиод\\w*|лед)\\s+(?:лине?[ий]н\\w*\\s+)?(?:тяло|панел\\w*)\\b",
     "\\b(?:лине?[ий]н\\w*|панел\\w*)\\s+(?:led|светодиод\\w*|лед\\w*|осветителн\\w*)\\s+тяло\\b",
     "\\b(?:лед|led)\\s+\\d+\\s*w\\b|\\b\\d+\\s*w\\b[^,;]{0,12}\\b(?:лед|led)\\b",
@@ -1653,12 +2305,58 @@
       "lamp_w"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "street",
+     "pattern": "\\bулич\\w*"
+    },
+    {
+     "id": "park",
+     "pattern": "\\bпарков\\w*|\\bградинск\\w*"
+    },
+    {
+     "id": "flood",
+     "pattern": "\\bпрожектор\\w*"
+    },
+    {
+     "id": "wall",
+     "pattern": "\\bаплик(?!аци)\\w*|\\bаплиц(?:и|ите)\\b"
+    },
+    {
+     "id": "ceiling",
+     "pattern": "\\bплафо\\w*"
+    },
+    {
+     "id": "downlight",
+     "pattern": "\\bлун(?:а|и|ата|ите)\\b|\\bлуничк\\w*"
+    },
+    {
+     "id": "pendant",
+     "pattern": "\\bпендел\\w*|\\bполиле\\w*|\\bлюстр\\w*"
+    },
+    {
+     "id": "panel",
+     "pattern": "\\bпанел\\w*"
+    },
+    {
+     "id": "linear",
+     "pattern": "\\bлине?ин\\w*"
+    },
+    {
+     "id": "emergency",
+     "pattern": "\\bавари\\w*|\\bевакуацион\\w*|\\bаот\\b"
+    },
+    {
+     "id": "lamp",
+     "pattern": "(?:^\\s*|\\bна\\s+)(?:[\\w-]+\\s+){0,2}(?:крушк\\w*|ламп(?:а|и|ата|ите)\\b)"
+    }
    ]
   },
   {
    "id": "socket",
    "object_patterns": [
-    "\\b(?:контакт\\w*|розетк\\w*)",
+    "\\b(?:контакт(?!\\w*[\\s)/]+излаз)\\w*|розетк\\w*)",
     "\\b(?:контак\\b\\s*тип\\w*|контак\\s+тип|шуко\\w*)",
     "\\bконтак\\b"
    ],
@@ -1670,6 +2368,28 @@
       "extras"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "data",
+     "pattern": "\\brj\\s*-?\\d+|\\bданни\\b|\\bинтернет\\w*|\\bкомпютър\\w*"
+    },
+    {
+     "id": "three_phase",
+     "pattern": "\\bтрифаз\\w*|\\b(?:380|400)\\s*[vв]\\b"
+    },
+    {
+     "id": "single_phase",
+     "pattern": "\\bмонофаз\\w*|\\bшуко\\w*|\\bschuko\\w*|\\b(?:220|230)\\s*[vв]\\b"
+    },
+    {
+     "id": "tv",
+     "pattern": "\\btv\\b|\\bтв\\b|\\bтелевиз\\w*"
+    },
+    {
+     "id": "phone",
+     "pattern": "\\bтелефон\\w*"
+    }
    ]
   },
   {
@@ -1679,7 +2399,25 @@
     "\\b(?:серие?н|девиаторе?н|кръстат|паралеле?н)\\w*\\s*(?:влагозащите?н\\w*)?",
     "\\b(?:двойн|тройн|двоен|троен)\\w*\\s+(?:влагозащите?н\\w*\\s+)?(?:ключ\\w*|превключвател\\w*|бутон\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "serial",
+     "pattern": "\\bсерие?н\\w*|\\bсх\\.?\\s*5\\b"
+    },
+    {
+     "id": "two_way",
+     "pattern": "\\bдевиатор\\w*|\\bсх\\.?\\s*6\\b"
+    },
+    {
+     "id": "cross",
+     "pattern": "\\bкръстат\\w*|\\bсх\\.?\\s*7\\b"
+    },
+    {
+     "id": "single",
+     "pattern": "\\bеднополюс\\w*|\\bединичен\\s+ключ\\w*|\\bключ\\w*\\s+единичен|\\bсх\\.?\\s*1\\b"
+    }
+   ]
   },
   {
    "id": "camera",
@@ -1700,9 +2438,34 @@
     "\\b(?:натоварван\\w*|прехвърлян\\w*)\\s+(?:с|на|до)\\s+(?:багер|самосвал|камион)\\w*",
     "\\bтранспорт\\w*\\s+със\\s+самосвал",
     "\\bразчистван\\w*\\s+(?:и\\s+\\w+\\s+)?на\\s+терен\\w*|\\bпочистван\\w*\\s+на\\s+терен\\w*|\\b(?:фино\\s+)?планиран\\w*\\s+(?:и\\s+\\w+\\s+)?(?:на\\s+)?терен\\w*|\\bуплътн\\w*\\s+на\\s+пласт\\w*\\s+през\\s+\\d",
-    "\\bпрехвърлян\\w*\\s+(?:до\\s+)?\\d"
+    "\\bпрехвърлян\\w*\\s+(?:до\\s+)?\\d",
+    "\\bхумус\\w*",
+    "\\bпревоз\\w*\\s+(?:на\\s+)?з\\.?\\s*мас\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "topsoil",
+     "pattern": "\\bхумус\\w*"
+    },
+    {
+     "id": "fill",
+     "pattern": "\\b(?:обратн\\w*\\s+)?(?:насип\\w*|засип\\w*|зариван\\w*|запълван\\w*)(?![^.;]*\\bхумус)"
+    },
+    {
+     "id": "dig",
+     "pattern": "\\b(?:изкоп(?!ан)\\w*|транше\\w*|котлован\\w*)(?![^.;]*\\bхумус)"
+    },
+    {
+     "id": "haul",
+     "pattern": "\\b(?:превоз\\w*|извозван\\w*|транспорт\\w*|депониран\\w*)(?![^.;]*\\bхумус)"
+    },
+    {
+     "id": "load",
+     "pattern": "\\b(?:натоварван\\w*|товарен\\w*|разтоварван\\w*)(?![^.;]*\\bхумус)"
+    }
+   ],
+   "kind_mode": "first"
   },
   {
    "id": "roof_tile",
@@ -1723,6 +2486,16 @@
       "width_mm"
      ]
     }
+   ],
+   "kinds": [
+    {
+     "id": "gutter",
+     "pattern": "\\b[уо]лу[кц]\\w*|\\bводосточ\\w*"
+    },
+    {
+     "id": "chase",
+     "pattern": "\\bуле[йи]\\w*"
+    }
    ]
   },
   {
@@ -1730,12 +2503,32 @@
    "object_patterns": [
     "\\b(?:парапет\\w*|ръкохватк\\w*|ограждан\\w*|балюстрад\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "railing",
+     "pattern": "\\bпарапет\\w*|\\bбалюстрад\\w*|\\bограждан\\w*"
+    },
+    {
+     "id": "handrail",
+     "pattern": "\\bръкохватк\\w*"
+    }
+   ],
+   "kind_mode": "first"
   },
   {
    "id": "fence",
    "object_patterns": [
-    "\\b(?:ограда\\w*|ограждени\\w*)"
+    "\\b(?:ограда\\w*|ограждени\\w*)",
+    "\\bоградн\\w*\\s+(?:пан\\w*|мреж\\w*|елемент\\w*|кол\\w*)"
+   ],
+   "notation": []
+  },
+  {
+   "id": "restraint_terminal",
+   "object_patterns": [
+    "\\b(?:дълг\\w*|къс\\w*)\\s+занул\\w*",
+    "\\bтерминал\\w*\\s+клас\\s*[pр]\\s*\\d"
    ],
    "notation": []
   },
@@ -1745,7 +2538,9 @@
     "\\b(?:оград\\w*|ограждени\\w*|парапет\\w*)\\b[^,.;:]{0,60}\\b(?:h\\s*\\d+\\s*w\\s*\\d+|н\\s*\\d+\\s*в\\s*\\d+|h\\d+w\\d+|н\\d+в\\d+)\\b",
     "\\b(?:h\\s*\\d+\\s*w\\s*\\d+|н\\s*\\d+\\s*в\\s*\\d+|h\\d+w\\d+|н\\d+в\\d+)\\b",
     "\\b(?:пътн\\w*|магистралн\\w*|мостов\\w*|откосн\\w*)\\s+(?:оград\\w*|ограждени\\w*|парапет\\w*)",
-    "\\b(?:ограничителн\\w*|удържащ\\w*|предпазн\\w*)\\s+систем\\w*"
+    "\\b(?:ограничителн\\w*|удържащ\\w*|предпазн\\w*)\\s+систем\\w*",
+    "\\bспо\\b",
+    "\\bстепен\\w*\\s+на\\s+задържане"
    ],
    "notation": []
   },
@@ -1775,6 +2570,32 @@
       "diam_mm",
       "depth_mm"
      ]
+    }
+   ],
+   "kinds": [
+    {
+     "id": "inspection",
+     "pattern": "\\bревиз\\w*|\\bрш\\b"
+    },
+    {
+     "id": "water_meter",
+     "pattern": "\\bводомер\\w*"
+    },
+    {
+     "id": "gully",
+     "pattern": "\\bдъждов\\w*|\\bдъждоприем\\w*|\\bдождеприем\\w*"
+    },
+    {
+     "id": "well",
+     "pattern": "\\bкладен\\w*"
+    },
+    {
+     "id": "ps",
+     "pattern": "\\bпс\\b"
+    },
+    {
+     "id": "lps",
+     "pattern": "\\bлпс\\b"
     }
    ]
   },
@@ -1891,6 +2712,20 @@
    "notation": []
   },
   {
+   "id": "playhouse",
+   "object_patterns": [
+    "\\bдетск\\w*\\s+къщ\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "table_tennis",
+   "object_patterns": [
+    "\\bтенис\\s+мас\\w*"
+   ],
+   "notation": []
+  },
+  {
    "id": "sports_equipment",
    "object_patterns": [
     "\\b(?:футболе?н\\w*|хандбалн\\w*|вол[еи][ий]боле?н\\w*|баскетболе?н\\w*|спортн\\w*|тенис)\\s+врат\\w*",
@@ -1953,7 +2788,13 @@
    "object_patterns": [
     "\\b(?:излаз|извод)\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "outlet",
+     "pattern": "\\bизлаз\\w*|\\bизвод\\w*"
+    }
+   ]
   },
   {
    "id": "pavement",
@@ -1967,7 +2808,13 @@
    "object_patterns": [
     "\\b(?:термо\\s*панел\\w*|сандвич\\w*\\s*панел\\w*|покривн\\w*\\s+панел\\w*|панел\\w*\\s+с\\s+(?:полиуретан|пур\\w*|изолаци\\w*))"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "panel",
+     "pattern": "\\b(?:термо|сандвич)?[\\s-]*панел\\w*"
+    }
+   ]
   },
   {
    "id": "partition",
@@ -2015,7 +2862,7 @@
    "id": "tank",
    "object_patterns": [
     "\\b(?:изгребн\\w*|септичн\\w*)\\s+ям\\w*|\\bям\\w*\\s+от\\s+полипропилен\\w*",
-    "\\b(?:резервоар\\w*|буферен\\w*\\s+съд|буферн\\w*\\s+съд\\w*|ак[уо]мулатор\\w*|балансов\\w*\\s+съд\\w*|разширителе?н\\w*\\s+съд\\w*|бидон\\w*)"
+    "\\b(?:рез[еоа]рвоар\\w*|буферен\\w*\\s+съд|буферн\\w*\\s+съд\\w*|ак[уо]мулатор\\w*|балансов\\w*\\s+съд\\w*|разширителе?н\\w*\\s+съд\\w*|бидон\\w*)"
    ],
    "notation": []
   },
@@ -2048,9 +2895,32 @@
     "\\bпаркет\\w*",
     "\\bламинат\\w*",
     "\\bасфалт\\w*",
-    "\\bмокет\\w*"
+    "\\bмокет\\w*",
+    "\\bстуден\\w*\\s+фрезован\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "wearing",
+     "pattern": "\\bизносващ\\w*|\\bплът(?:ен|на|но|ни)\\b"
+    },
+    {
+     "id": "binder",
+     "pattern": "\\bбиндер\\w*|\\bнеплът\\w*|\\bдолен\\s+пласт\\w*|\\bсвързващ\\w*\\s+пласт\\w*"
+    },
+    {
+     "id": "base",
+     "pattern": "\\bосновен\\s+пласт\\w*"
+    },
+    {
+     "id": "mill",
+     "pattern": "\\bфрезован\\w*"
+    },
+    {
+     "id": "tactile",
+     "pattern": "\\bтактилн\\w*"
+    }
+   ]
   },
   {
    "id": "subbase",
@@ -2058,9 +2928,24 @@
     "\\b(?:п[яъ]съчн\\w*|чакълен\\w*|баластре\\w*|трошенокамен\\w*|филцов\\w*|скал\\w*|минерал\\w*)\\s+(?:подложк\\w*|възглавниц\\w*|основ\\w*|пласт\\w*|легл\\w*)",
     "\\b(?:подложк\\w*|възглавниц\\w*|основ\\w*\\s+пласт\\w*|пътн\\w*\\s+основ\\w*|легл\\w*)\\s+(?:от|с)\\s+(?:п[яъ]съ[кч]\\w*|чакъл\\w*|трош\\w*|баластр\\w*|скал\\w*|минерал\\w*|филц\\w*)",
     "\\bбанкет\\w*",
-    "\\b(?:инертн\\w*\\s+материал\\w*|(?:п[яъ]съ[кч]|чакъл)\\w*\\s+(?:\\w+\\s+)?фракц\\w*|фракц\\w*\\s+(?:на\\s+)?(?:п[яъ]съ[кч]|чакъл)\\w*)"
+    "\\b(?:инертн\\w*\\s+материал\\w*|(?:п[яъ]съ[кч]|чакъл)\\w*\\s+(?:\\w+\\s+)?фракц\\w*|фракц\\w*\\s+(?:на\\s+)?(?:п[яъ]съ[кч]|чакъл)\\w*)",
+    "\\bпътн\\w*\\s+основ\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "bed",
+     "pattern": "\\bподложк\\w*|\\bлегл\\w*|\\bвъзглавниц\\w*|\\bп[яъ]съчн\\w*\\s+основ\\w*"
+    },
+    {
+     "id": "road_base",
+     "pattern": "\\bпътн\\w*\\s+основ\\w*|\\bоснов\\w*\\s+пласт\\w*|\\bоснов\\w*\\s+от\\s+трош\\w*|\\bтрош\\w*\\.?\\s*камен\\w*\\s+основ\\w*"
+    },
+    {
+     "id": "shoulder",
+     "pattern": "\\bбанкет\\w*"
+    }
+   ]
   },
   {
    "id": "warning_tape",
@@ -2069,9 +2954,21 @@
     "\\bлент\\w*\\s+надпис\\b",
     "\\bлент\\w*\\s+за\\s+(?:водопровод\\w*|кабел\\w*|оптич\\w*|газ\\w*|канал\\w*|електр\\w*|мреж\\w*|тръб\\w*|телефон\\w*)",
     "\\bмаркир\\w*\\s+лент\\w*",
-    "\\bлент\\w*\\s+за\\s+маркир\\w*"
+    "\\bлент\\w*\\s+за\\s+маркир\\w*",
+    "\\bлент\\w*\\s*[\\\"'„“”«]?\\s*внимание\\b",
+    "\\bлент\\w*\\s+сигналн\\w*"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "warning",
+     "pattern": "\\bсигна\\w*|\\bобозначител\\w*|\\bпредупредител\\w*|\\bвнимание\\b|\\bмаркир\\w*"
+    },
+    {
+     "id": "detector",
+     "pattern": "\\bдетектор\\w*"
+    }
+   ]
   },
   {
    "id": "road_sign",
@@ -2081,7 +2978,8 @@
     "\\bрелефн\\w*\\s+надпис\\w*",
     "\\bнадпис\\s+с\\s+диспечерск\\w*",
     "\\bкабелн\\w*\\s+марк(?:ер|иров)\\w*",
-    "^\\s*(?:[абвгдежАБВГДЕЖaAbB]\\s*\\.?\\s*\\d+|[тTt]\\s*\\.?\\s*(?:[1-9]|1\\d|2[0-5]))(?:[.,/]\\d+)*(?:\\s*[-–]\\s*[\\w.]+)*\\s*$"
+    "^\\s*(?:[абвгдежАБВГДЕЖaAbB]\\s*\\.?\\s*\\d+|[тTt]\\s*\\.?\\s*(?:[1-9]|1\\d|2[0-5]))(?:[.,/]\\d+)*(?:\\s*[-–]\\s*[\\w.]+)*\\s*$",
+    "\\bзнак\\s+[а-жa-g]\\s*-?\\s*\\d+"
    ],
    "notation": []
   },
@@ -2093,7 +2991,21 @@
     "\\bмаркировк\\w*\\s+за\\s+безопасност",
     "^\\s*[мm]\\s*\\d+(?:[.,]\\d+)?(?:\\s+[/\\d.,\\s]+)?\\s*$"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "horizontal",
+     "pattern": "\\bхоризонталн\\w*|\\bпътн\\w*\\s+маркировк\\w*|\\bнадлъжн\\w*|\\bнапречн\\w*|\\bпрекъснат\\w*|\\bнепрекъснат\\w*|\\bосев\\w*"
+    },
+    {
+     "id": "vertical",
+     "pattern": "\\bвертикалн\\w*"
+    },
+    {
+     "id": "safety",
+     "pattern": "\\bза\\s+безопасност"
+    }
+   ]
   },
   {
    "id": "rainwater_hopper",
@@ -2121,7 +3033,8 @@
   {
    "id": "transformer",
    "object_patterns": [
-    "\\b(?:трансформатор\\w*|трафо\\w*)"
+    "\\b(?:трансформатор\\w*|трафо\\w*)",
+    "\\bтр-р\\b"
    ],
    "notation": []
   },
@@ -2187,7 +3100,8 @@
    "object_patterns": [
     "\\bуплътнител\\w*\\s+пръстен\\w*",
     "\\bуплътнител\\w*\\s+гарнитур\\w*",
-    "\\bпрокладк\\w*"
+    "\\bпрокладк\\w*",
+    "\\bгумен\\w*\\s+уплътн(?:ение|ения|ител\\w*)"
    ],
    "notation": []
   },
@@ -2224,7 +3138,8 @@
    "object_patterns": [
     "\\bвременн\\w*\\s+организаци\\w*\\s+на\\s+движени\\w*",
     "\\bорганизаци\\w*\\s+на\\s+движението",
-    "\\b(?:отклоняване|пренасочване|пренасочване)\\s+на\\s+движени\\w*"
+    "\\b(?:отклоняване|пренасочване|пренасочване)\\s+на\\s+движени\\w*",
+    "\\bвобд\\b"
    ],
    "notation": []
   },
@@ -2266,7 +3181,10 @@
    "object_patterns": [
     "\\bбатери\\w*\\s+за\\s+съхранени\\w*",
     "\\bакумулаторн\\w*\\s+(?:батери\\w*|систем\\w*|блок\\w*)",
-    "\\bсистема\\s+за\\s+съхранение\\s+на\\s+(?:електро)?енерги\\w*"
+    "\\bсистема\\s+за\\s+съхранение\\s+на\\s+(?:електро)?енерги\\w*",
+    "\\bбатери(?:я|и|ята|ите)\\b(?=[^;]{0,40}(?:vrla|agm|lifepo|li-?ion|\\d\\s*(?:v|в|ah|ач|kwh|квтч)\\b|алкалн\\w*|литиев\\w*|bts\\b))",
+    "\\bбатериен\\w*\\s+блок\\w*",
+    "\\bкомплект\\w*\\s+батери\\w*"
    ],
    "notation": []
   },
@@ -2294,7 +3212,19 @@
     "\\b(?:разкъртван\\w*|разбиван\\w*|къртен\\w*|събарян\\w*|демонтиран\\w*\\s+и\\s+разкъртван\\w*)",
     "\\bпрекъсван\\w*\\s+на\\s+(?:ел\\.?\\w*|водоснабд\\w*|топлозахранв\\w*|електрозахранв\\w*|газоснабд\\w*|канализац\\w*)"
    ],
-   "notation": []
+   "notation": [],
+   "kinds": [
+    {
+     "id": "break",
+     "pattern": "\\bразкъртван\\w*|\\bразбиван\\w*|\\bразрушаван\\w*|\\bкъртен\\w*|\\bсъбарян\\w*"
+    },
+    {
+     "id": "mill",
+     "pattern": "\\bфрезован\\w*"
+    }
+   ],
+   "work_family": true,
+   "kind_mode": "first"
   },
   {
    "id": "ventilation",
@@ -2357,6 +3287,250 @@
    "id": "rack",
    "object_patterns": [
     "\\bстелаж\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "lintel",
+   "object_patterns": [
+    "\\bщурц\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "mirror",
+   "object_patterns": [
+    "\\bогледал(?:о|а|ото|ата)\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "pile",
+   "object_patterns": [
+    "\\b(?:изливн\\w*\\s+|набивн\\w*\\s+|сондажн\\w*\\s+)?пилот(?:и|а|ът|ите)?\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "boring",
+   "object_patterns": [
+    "\\b(?:хор(?:изонтал\\w*|\\.)\\s*)?сондаж(?!н)\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "refnet_joint",
+   "object_patterns": [
+    "\\bразклонител\\w*\\s+за\\s+хладил\\w*\\s+агент\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "refrigerant",
+   "object_patterns": [
+    "(?<!за\\s)\\bхладил\\w*\\s+агент\\w*",
+    "\\bфреон\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "sfp_module",
+   "object_patterns": [
+    "\\bsfp\\+?\\s+(?:оптич\\w*\\s+)?модул\\w*",
+    "^\\s*sfp\\+?(?=\\s|$)"
+   ],
+   "notation": []
+  },
+  {
+   "id": "optical_distribution",
+   "object_patterns": [
+    "\\bоптич\\w*\\s+разпределител\\w*",
+    "\\bodf\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "fiber_splice",
+   "object_patterns": [
+    "\\bспла[ий]с\\w*",
+    "\\bоптич\\w*\\s+(?:заверк\\w*|заварк\\w*)"
+   ],
+   "notation": []
+  },
+  {
+   "id": "cover",
+   "object_patterns": [
+    "\\b(?:чугунен\\w*\\s+|ревизионен\\w*\\s+|метален\\w*\\s+|бетонов\\w*\\s+)?капа(?:к|ци)\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "drip_line",
+   "object_patterns": [
+    "\\bкапков\\w*\\s+(?:маркуч\\w*|тръб\\w*|лент\\w*|лини\\w*)"
+   ],
+   "notation": []
+  },
+  {
+   "id": "drip_emitter",
+   "object_patterns": [
+    "\\bкапкообразувател\\w*",
+    "\\bкапкоотделител\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "bell",
+   "object_patterns": [
+    "\\bзвънец\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "strobe",
+   "object_patterns": [
+    "\\bстробн\\w*\\s+светлин\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "carousel",
+   "object_patterns": [
+    "\\bвъртележк\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "chess_set",
+   "object_patterns": [
+    "\\bфигур\\w*\\s+за\\s+шах\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "picnic_table",
+   "object_patterns": [
+    "\\b(?:парков\\w*\\s+)?мас\\w*\\s+за\\s+пикник\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "sunbed",
+   "object_patterns": [
+    "\\bшезлонг\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "bus_shelter",
+   "object_patterns": [
+    "\\bспирков\\w*\\s+заслон\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "dishwasher",
+   "object_patterns": [
+    "\\b(?:съдо)?миялн\\w*\\s+машин\\w*",
+    "\\bсъдомиялн\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "neutral_section",
+   "object_patterns": [
+    "\\bнеутралн\\w*\\s+секци\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "hydrant",
+   "object_patterns": [
+    "\\bхидрант\\w*",
+    "\\bпх\\b"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "hydrant",
+     "pattern": "\\bпх\\b|\\bхидрант\\w*"
+    }
+   ]
+  },
+  {
+   "id": "ditch",
+   "object_patterns": [
+    "\\b(?:облицован\\w*\\s+)?окоп(?:и|а|ът|ите)?\\b"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "lined",
+     "pattern": "\\bоблицован\\w*"
+    },
+    {
+     "id": "earth",
+     "pattern": "\\bземен\\w*|\\bземни\\b"
+    }
+   ]
+  },
+  {
+   "id": "decking",
+   "object_patterns": [
+    "\\bдекинг\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "site_cleaning",
+   "object_patterns": [
+    "\\b(?:почистван\\w*|разчистван\\w*)\\s+(?:и\\s+\\w+\\s+)?(?:на\\s+)?(?:строителн\\w*\\s+|работн\\w*\\s+)?площадк\\w*"
+   ],
+   "notation": []
+  },
+  {
+   "id": "safety_plan",
+   "object_patterns": [
+    "\\bпбз\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "certification",
+   "object_patterns": [
+    "\\bдейност\\w*\\s+по\\s+сертифицир\\w*",
+    "\\bсертифициран\\w*\\s+на\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "programming",
+   "object_patterns": [
+    "\\bпрограмиран\\w*\\s+на\\b"
+   ],
+   "notation": []
+  },
+  {
+   "id": "it_rack",
+   "object_patterns": [
+    "\\brack\\b"
+   ],
+   "notation": [],
+   "kinds": [
+    {
+     "id": "battery",
+     "pattern": "\\bбатери\\w*|\\bbms\\b|\\bакумулатор\\w*"
+    },
+    {
+     "id": "cabinet",
+     "pattern": "\\b\\d{1,2}\\s*u\\b|\\bшкаф\\w*|\\bкомуникацион\\w*|\\bсървър\\w*"
+    }
+   ]
+  },
+  {
+   "id": "weed_barrier",
+   "object_patterns": [
+    "\\bантиплевел\\w*"
    ],
    "notation": []
   }
@@ -2675,6 +3849,10 @@
   {
    "id": "waterproofing",
    "pattern": "\\b(?:хидроизолац\\w*|хидроизолир\\w*|хидрофобиз\\w*|хидроизолацион\\w*)"
+  },
+  {
+   "id": "paving_stone",
+   "pattern": "\\bпаваж\\w*|\\bпавет\\w*|\\bпавьор\\w*"
   }
  ],
  "context_operations": [

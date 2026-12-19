@@ -33,6 +33,9 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from datetime import date as _date
@@ -646,6 +649,21 @@ async def _evm_snapshot_portfolio(
     return snap
 
 
+_EVM_MEMO: ContextVar[
+    dict[tuple[int, uuid.UUID | None, frozenset[uuid.UUID] | None], EVMSnapshot] | None
+] = ContextVar("_bi_evm_snapshot_memo", default=None)
+
+
+@contextmanager
+def evm_snapshot_memo() -> Iterator[None]:
+    """Memoize ``_evm_snapshot`` within one request/snapshot call."""
+    token = _EVM_MEMO.set({})
+    try:
+        yield
+    finally:
+        _EVM_MEMO.reset(token)
+
+
 async def _evm_snapshot(
     session: AsyncSession,
     project_id: uuid.UUID | None,
@@ -662,9 +680,22 @@ async def _evm_snapshot(
     :func:`_evm_snapshot_portfolio`. ``allowed_project_ids`` scopes the
     portfolio fan-out to the caller's accessible projects (IDOR defence).
     """
-    if project_id is None:
-        return await _evm_snapshot_portfolio(session, allowed_project_ids)
-    return await _evm_snapshot_for_project(session, project_id)
+    memo = _EVM_MEMO.get()
+    key = (
+        id(session),
+        project_id,
+        frozenset(allowed_project_ids) if allowed_project_ids is not None else None,
+    )
+    if memo is not None and key in memo:
+        return memo[key]
+    snap = (
+        await _evm_snapshot_portfolio(session, allowed_project_ids)
+        if project_id is None
+        else await _evm_snapshot_for_project(session, project_id)
+    )
+    if memo is not None:
+        memo[key] = snap
+    return snap
 
 
 def _evm_currency_result(
@@ -3881,20 +3912,29 @@ async def benchmark(
     session: AsyncSession,
     *,
     project_id: uuid.UUID | None,
+    allowed_project_ids: set[uuid.UUID] | None = None,
 ) -> dict[str, Any]:
     """Return ``{value, median, percentile}`` comparing the project's KPI
-    to the portfolio median computed across all active projects.
+    to the portfolio median computed across the caller's accessible projects.
 
     Skipped when:
         * ``project_id`` is None (caller already at portfolio level)
+        * ``allowed_project_ids`` is empty or excludes ``project_id``
         * No other projects exist
     """
     if project_id is None:
         return {}
+    if allowed_project_ids is not None and (
+        not allowed_project_ids or project_id not in allowed_project_ids
+    ):
+        return {}
     try:
         from app.modules.projects.models import Project  # type: ignore
 
-        rows = (await session.execute(select(Project))).scalars().all()
+        stmt = select(Project.id)
+        if allowed_project_ids is not None:
+            stmt = stmt.where(Project.id.in_(allowed_project_ids))
+        project_ids = (await session.execute(stmt)).scalars().all()
     except ImportError:
         return {}
     except Exception:
@@ -3904,9 +3944,9 @@ async def benchmark(
     project_values: list[Decimal] = []
     target_value: Decimal | None = None
     failed_projects = 0
-    for proj in rows:
+    for pid in project_ids:
         try:
-            result = await compute(code, session, project_id=proj.id)
+            result = await compute(code, session, project_id=pid)
         except Exception:
             # One project must not sink the whole benchmark, but a silently
             # skipped project shifts the median and the percentile the user
@@ -3917,7 +3957,7 @@ async def benchmark(
         if result.source_record_count == 0:
             continue
         project_values.append(result.value)
-        if proj.id == project_id:
+        if pid == project_id:
             target_value = result.value
     if failed_projects:
         logger.warning(
@@ -3925,7 +3965,7 @@ async def benchmark(
             "the median and percentile are based on the remaining ones",
             code,
             failed_projects,
-            len(rows),
+            len(project_ids),
         )
     if not project_values or target_value is None:
         return {}

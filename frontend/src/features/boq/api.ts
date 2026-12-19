@@ -2385,6 +2385,15 @@ export const boqApi = {
     apiPost<NormAutoJob>(
       `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs/${encodeURIComponent(jobId)}/cancel`,
     ),
+  resolveAutoNormJob: (boqId: string, jobId: string, action: 'keep' | 'discard') =>
+    apiPost<NormAutoJob, { action: 'keep' | 'discard' }>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/jobs/${encodeURIComponent(jobId)}/resolve`,
+      { action },
+    ),
+  getAutoNormCheckpoint: (boqId: string, minScore = 0.8) =>
+    apiGet<NormAutoCheckpoint>(
+      `/v1/boq/boqs/${encodeURIComponent(boqId)}/norm-analysis/auto-apply/checkpoint?min_score=${minScore}`,
+    ),
 
   inspectEopTender: (tenderId: string) =>
     apiGet<EopTenderIntelligenceResponse>(
@@ -3317,6 +3326,19 @@ export interface NormAutoApplyRequest {
   /** Chunked calls: ids earlier chunks already decided (applied or
    *  skipped) so they are never reprocessed. */
   processed_ids?: string[];
+  /** Resume from saved stop checkpoint (skip unchanged skipped lines). */
+  resume?: boolean;
+}
+
+export interface NormAutoCheckpoint {
+  has_checkpoint: boolean;
+  last_ordinal: string | null;
+  applied_count: number;
+  skipped_count: number;
+  remaining_resume: number;
+  remaining_all: number;
+  updated_at: string | null;
+  decision_logic_matches: boolean;
 }
 
 export interface NormAutoApplyItem {
@@ -3363,6 +3385,10 @@ export interface NormAutoJob {
   items: NormAutoApplyItem[];
   error: string | null;
   cancel_requested: boolean;
+  awaiting_decision?: boolean;
+  resolution?: 'kept' | 'discarded' | null;
+  rollback_count?: number;
+  last_ordinal?: string | null;
 }
 
 export interface NormAnalysisApplyResponse {

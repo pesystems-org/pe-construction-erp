@@ -14,7 +14,13 @@ import re
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 
-from app.modules.cost_match.bulgarian import _LOCATION_RES, _MATERIAL_RES, _MIX_PHRASE_RE
+from app.modules.cost_match.bulgarian import (
+    _LOCATION_RES,
+    _MATERIAL_RES,
+    _MIX_PHRASE_RE,
+    parse_work,
+    strip_boilerplate,
+)
 from app.modules.cost_match.hash_lane import extract_brands, resolve_chapter_family
 from app.modules.cost_match.matcher import (
     _GENERIC_TERMS,
@@ -69,6 +75,10 @@ class Signature:
     residual_terms: tuple[str, ...] = ()
     bundled_ops: tuple[str, ...] = ()
     object_locations: tuple[str, ...] = ()
+    # Which thing of the family the row names (catalogue "kinds"); empty = the genus.
+    object_kinds: tuple[str, ...] = ()
+    # The words with which the row itself names the object (the family patterns' matches).
+    object_name: tuple[str, ...] = ()
 
     def cell_key(self) -> tuple[str | None, str | None, str | None]:
         """The recall bucket: family + op-class + unit-class. ``gate``
@@ -185,10 +195,15 @@ def _sign_cached(text: str, unit: str | None, chapter: str | None) -> Signature:
     )
     if unit:
         fired += (f"unit:{unit}",)
+    # The same parse canonical_work ran (both cached): the kind is read where the object was chosen.
+    parsed = parse_work(strip_boilerplate(text)) if work.object else None
+    kinds = tuple(sorted(parsed.kinds)) if parsed else ()
+    name = tuple(sorted(parsed.name)) if parsed else ()
+    fired += tuple(f"kind:{k}" for k in kinds)
     return Signature(
         dict_hash=dict_hash(),
         object_family=work.object,
-        object_head=work.object,  # finer head split is a vocab refinement
+        object_head=f"{work.object}:{'+'.join(kinds)}" if kinds else work.object,
         op_class=_op_class(work.scope, work.operations, work.object),
         operations=tuple(sorted(work.operations)),
         unit_class=normalize_unit(unit),
@@ -207,6 +222,8 @@ def _sign_cached(text: str, unit: str | None, chapter: str | None) -> Signature:
         residual_terms=tuple(sorted(residual)),
         bundled_ops=tuple(sorted(work.bundled_ops)),
         object_locations=tuple(sorted(work.object_locations)),
+        object_kinds=kinds,
+        object_name=name,
     )
 
 

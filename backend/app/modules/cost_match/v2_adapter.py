@@ -20,6 +20,7 @@ import json
 import logging
 import os
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 _log = logging.getLogger(__name__)
 from pathlib import Path
@@ -234,14 +235,59 @@ def _row_to_corpus_row(r) -> CorpusRow:
     )
 
 
-def _build_index(rows) -> SignatureIndex:
+def _sign_row_chunk(chunk: list[dict[str, Any]]) -> list[CorpusRow]:
+    """Worker entry point: sign a chunk of plain row dicts into CorpusRows."""
+    return [_row_to_corpus_row(r) for r in chunk]
+
+
+def _build_index(
+    rows,
+    *,
+    workers: int | None = None,
+    min_parallel_rows: int = 5000,
+) -> SignatureIndex:
     """Sign+seat fetched ``oe_costs_item`` rows into a FRESH index.
 
-    Runs in a worker thread: 137k x sign() is minutes of pure CPU. On the
-    event loop it starved every request until the bake completed - the
-    listener accepted connections that nothing served."""
-    idx = SignatureIndex()
+    Runs in a worker thread (or across ``ProcessPoolExecutor`` workers for
+    large offline bakes): 276k x sign() is ~8 minutes single-core. Parallel
+    chunks preserve exact original row order and fall back cleanly to the
+    single-process loop if spawning workers is unavailable.
+    """
+    if workers is None:
+        try:
+            workers = int(os.environ.get("OE_BAKE_WORKERS") or 1)
+        except ValueError:
+            workers = 1
+
     total = len(rows)
+    if workers > 1 and total >= min_parallel_rows:
+        from concurrent.futures import ProcessPoolExecutor
+
+        plain_rows = [r if isinstance(r, dict) else dict(r) for r in rows]
+        n_chunks = min(total, max(workers, workers * 4))
+        chunk_size = (total + n_chunks - 1) // n_chunks
+        chunks = [
+            plain_rows[i : i + chunk_size] for i in range(0, total, chunk_size)
+        ]
+        try:
+            idx = SignatureIndex()
+            seated = 0
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for signed_chunk in pool.map(_sign_row_chunk, chunks):
+                    for crow in signed_chunk:
+                        idx.add(crow)
+                    seated += len(signed_chunk)
+                    if seated % 25000 < len(signed_chunk) or seated == total:
+                        _log.info("v2 re-sign (%dw): %d/%d rows", workers, seated, total)
+            return idx
+        except Exception:
+            _log.warning(
+                "v2 parallel bake (%dw) failed; falling back to single-process",
+                workers,
+                exc_info=True,
+            )
+
+    idx = SignatureIndex()
     for n, r in enumerate(rows, 1):
         idx.add(_row_to_corpus_row(r))
         if n % 25000 == 0:
@@ -298,9 +344,13 @@ async def _apply_corpus_delta(
         await conn.close()
 
     staged_ids = set(idx._by_item)
-    if staged_ids and staged_ids.isdisjoint(live_ids):
+    if staged_ids and (
+        staged_ids.isdisjoint(live_ids)
+        or (len(staged_ids) >= 100 and len(staged_ids & live_ids) < int(0.8 * len(staged_ids)))
+    ):
         raise ForeignCacheError(
-            "staged index shares no item_ids with the live corpus - "
+            "staged index does not match the live corpus item_id set "
+            f"(overlap {len(staged_ids & live_ids)}/{len(staged_ids)}) - "
             "pickle was baked from a different database"
         )
     removed = sum(

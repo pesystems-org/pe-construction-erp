@@ -17,8 +17,15 @@ from app.modules.cost_match.sign import (
     primary_ops,
     spec_conflict,
 )
-from app.modules.cost_match.bulgarian import _MATERIAL_RES
+from app.modules.cost_match.bulgarian import _MATERIAL_RES, PURPOSE_MARK, THING_MARK
 from app.modules.cost_match.vocab.materials_bg import material_covers
+from app.modules.cost_match.work_catalog import (
+    family_kind_ids,
+    is_work_family,
+    may_be_one_work,
+    names_are_species,
+    names_must_cover,
+)
 from app.modules.cost_match.vocab.objects_bg import ACCESSORY_SCOPE_ROOTS
 from app.modules.cost_match.vocab.operations_bg import (
     ANCILLARY_OPS,
@@ -209,7 +216,67 @@ _IN = VoterVerdict(True, None)
 # Pass steps carry no per-pair data, and GateStep is frozen: one shared instance per stage
 # instead of a fresh object for every passed stage of every gate call (perf Tier A1,
 # 2026-11-23 - 21.5 M throwaway objects on a 667-line run).
-_PASS = {g: GateStep(g, "pass") for g in ('family', 'family_proof', 'identity', 'op_class', 'unit_class', 'spec_window', 'spec_presence', 'chapter', 'op_direction', 'op_scope', 'material', 'object_location', 'attr_conflict', 'residual_proof', 'residual', 'accessory_scope')}
+_PASS = {g: GateStep(g, "pass") for g in ('family', 'family_proof', 'object_kind', 'identity', 'op_class', 'unit_class', 'spec_window', 'spec_presence', 'chapter', 'op_direction', 'op_scope', 'material', 'object_location', 'attr_conflict', 'residual_proof', 'residual', 'accessory_scope')}
+
+
+def _same_root(a: str, b: str) -> bool:
+    """One word in two forms: тръба/тръби/тръбна, изкоп/изкопаване, кофраж/кофражна, улук/улуци,
+    знак/знаци, шина/шини."""
+    if a == b:
+        return True
+    k = 0
+    for x, y in zip(a, b, strict=False):
+        if x != y:
+            break
+        k += 1
+    if k >= 4 or _name_stem(a) == _name_stem(b):
+        return True
+    # a typing slip in a long word: контрукция / конструкция
+    return len(a) >= _NEAR_MIN and len(b) >= _NEAR_MIN and _one_edit(a, b)
+
+
+_NAME_ENDINGS = ("овете", "ите", "ове", "ата", "ото", "ият", "ия", "ът", "та", "то", "те",
+                 "и", "а", "о", "е", "я", "ъ")
+_PLURAL_SOFTENING = {"ц": "к", "з": "г"}
+
+
+@lru_cache(maxsize=65536)
+def _name_stem(word: str) -> str:
+    """The word without its ending, the plural's softened consonant restored (улуци -> улук)."""
+    for ending in _NAME_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            word = word[:-len(ending)]
+            break
+    if word.endswith("ен") and len(word) >= 5:
+        word = word[:-2] + "н"  # the adjective's fleeting vowel: пътен / пътна / пътни
+    return word[:-1] + _PLURAL_SOFTENING.get(word[-1], word[-1])
+
+
+@lru_cache(maxsize=262144)
+def _names_agree(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    """Two rows name the object alike when one side's naming words are all found (by root) on the
+    other: "плочи" agrees with "настилка от тактилни плочи", not with "паркет". A side that names
+    nothing proves nothing against the other."""
+    if not a or not b:
+        return True
+    return (all(any(_same_root(w, v) for v in b) for w in a)
+            or all(any(_same_root(w, v) for v in a) for w in b))
+
+
+@lru_cache(maxsize=262144)
+def _name_covered(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    """Every naming word of ``a`` is found (by root) among the naming words of ``b``."""
+    return all(any(_same_root(w, v) for v in b) for w in a)
+
+
+def _species_agree(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    """A species is its Latin name: every Latin-script naming word of ``a`` must be on ``b`` ("Spiraea
+    billardii" is not "Spiraea x Vanhouttei"). The other words ("храсти", "дървета") name the genus of the
+    work and agree as in any family."""
+    latin = tuple(w for w in a if w.isascii())
+    if latin and not _name_covered(latin, b):
+        return False
+    return _names_agree(tuple(w for w in a if not w.isascii()), tuple(w for w in b if not w.isascii()))
 
 
 def _families_conflict(a: Signature, b: Signature) -> bool:
@@ -223,10 +290,17 @@ def _families_conflict(a: Signature, b: Signature) -> bool:
     row cannot prove putty identity through the query's substrate word."""
     if not (a.object_family and b.object_family) or a.object_family == b.object_family:
         return False
-    a_mentions = (set(a.residual_terms) | set(a.word_roots)) - set(a.locations)
-    b_mentions = (set(b.residual_terms) | set(b.word_roots)) - set(b.locations)
+    # What a line only bundles past its "включително" is scope it carries along, not a second object
+    # it prices: "тръби, включително топлоизолация" is a pipe line and may not vote for a line that
+    # asks the insulation of pipes.
+    a_mentions = (set(a.residual_terms) | set(a.word_roots)) - set(a.locations) - set(a.inclusions)
+    b_mentions = (set(b.residual_terms) | set(b.word_roots)) - set(b.locations) - set(b.inclusions)
     if b.object_family in a_mentions and a.object_family in b_mentions:
-        return False
+        # ... and even then only where the two families can be one work read from two ends ("фаянсова
+        # облицовка" / "облицовка от фаянсови плочки", "разкъртване на настилка" / "настилка -
+        # разкъртване"). "Тръба с топлоизолация" and "топлоизолация на тръби" also name each other
+        # and are two different things (operator ruling 2026-12-03: unproven does not vote).
+        return not may_be_one_work(a.object_family, b.object_family)
     return True
 
 
@@ -259,6 +333,117 @@ def admits_cell_key(q_sig: Signature, r_sig: Signature) -> bool:
     if not op_classes_compatible(effective_query_op_class(q_sig), r_sig.op_class):
         return False
     return _units_compatible(q_sig, r_sig)
+
+
+def _split_thing(name) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(the words that name the object, the words that name a thing FOR it)`` - the second kind is
+    stored with ``THING_MARK`` in front ("§уплътнител" beside "шахта" and the purpose mark)."""
+    plain = tuple(w for w in name if not w.startswith(THING_MARK))
+    thing = tuple(w[len(THING_MARK):] for w in name if w.startswith(THING_MARK))
+    return plain, thing
+
+
+@lru_cache(maxsize=262144)
+def _things_agree(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    """Two purpose-marked rows name the same thing when they share a word for it (by root). The words of
+    a thing are loose - a size mark or an abbreviation rides along ("нова кан. РР" / "нова кан. същ.") -
+    so one shared word is enough and only a pair with NO common word is another thing (measured
+    2026-12-04: asking for a subset refused the same connection work and a guard set for its own box)."""
+    return any(_same_root(w, v) for w in a for v in b)
+
+
+def kind_verdict(q_kinds, r_kinds) -> str | None:
+    """The kind law for two readings of ONE object family: ``kind_unproven`` when the asking side names a
+    kind and the other names none (silence proves nothing), ``kind_mismatch`` when both name kinds and
+    share none, None otherwise. One rule for the price gate and for the norm / analysis lane."""
+    if q_kinds and not r_kinds:
+        return "kind_unproven"
+    if q_kinds and set(q_kinds).isdisjoint(r_kinds):
+        return "kind_mismatch"
+    return None
+
+
+def object_proof(q_sig: Signature, r_sig: Signature) -> GateStep | None:
+    """The veto of the ``object_kind`` stage for this pair, or None when the candidate names the same thing.
+
+    The norm / analysis scorers apply its kind law (``kind_verdict``) to their own candidates.
+    """
+    q_kinds = getattr(q_sig, "object_kinds", ()) or ()
+    r_kinds = getattr(r_sig, "object_kinds", ()) or ()
+    q_name, q_thing = _split_thing(getattr(q_sig, "object_name", ()) or ())
+    r_name, r_thing = _split_thing(getattr(r_sig, "object_name", ()) or ())
+    if q_sig.object_family and q_sig.object_family == r_sig.object_family:
+        q_for = PURPOSE_MARK in q_name
+        r_for = PURPOSE_MARK in r_name
+        if q_for != r_for:
+            # one side names the thing, the other a thing FOR it: "пилон" and "стойка за пилон"
+            return GateStep(
+                "object_kind", "veto",
+                f"name_mismatch:{' '.join(q_name)}:{' '.join(r_name)}",
+                f"{q_sig.object_family}: one side names the object itself, the other a thing for it",
+            )
+        if q_for and q_thing and r_thing and not _things_agree(q_thing, r_thing):
+            # both name a thing FOR the object and share no word for it: "уплътнител за шахта" and
+            # "бетонен пръстен за шахта". A side whose thing has no clean name proves nothing here.
+            return GateStep(
+                "object_kind", "veto", f"name_mismatch:{' '.join(q_thing)}:{' '.join(r_thing)}",
+                f"{q_sig.object_family}: a thing for it - query names {list(q_thing)}, candidate {list(r_thing)}",
+            )
+        verdict = kind_verdict(q_kinds, r_kinds)
+        if verdict == "kind_unproven":
+            return GateStep(
+                "object_kind", "veto", f"kind_unproven:{'+'.join(q_kinds)}",
+                f"{q_sig.object_family}: query names {list(q_kinds)}, candidate names no kind",
+            )
+        if verdict == "kind_mismatch":
+            return GateStep(
+                "object_kind", "veto", f"kind_mismatch:{'+'.join(q_kinds)}:{'+'.join(r_kinds)}",
+                f"{q_sig.object_family}: query names {list(q_kinds)}, candidate names {list(r_kinds)}",
+            )
+        if not q_kinds:
+            if q_name and not r_name:
+                # The row has no word of its own for the object - it is in the family only by its
+                # material ("асфалтобетон", "ламинат", "винилови плочи") or by a mark. It proves the
+                # line's object only when the line states that material: "настилка от ламиниран
+                # паркет" takes "паркет ламиниран", "тактилни плочи" does not take "винилови плочи".
+                q_mat, r_mat = set(q_sig.materials), set(r_sig.materials)
+                if not (q_mat & material_covers(r_sig.materials) or r_mat & material_covers(q_sig.materials)):
+                    return GateStep(
+                        "object_kind", "veto", f"name_unproven:{' '.join(q_name)}",
+                        f"{q_sig.object_family}: query names it {list(q_name)}, candidate names no object "
+                        f"word and shares no material ({sorted(q_mat)} vs {sorted(r_mat)})",
+                    )
+            else:
+                # A row that names a kind where the line names only the family is a species of the
+                # asked genus - but it must still carry the line's own words ("кабел" takes "кабел
+                # СВТ", not a row that says only "СВТ").
+                if names_are_species(q_sig.object_family):
+                    agree = _species_agree(tuple(q_name), tuple(r_name))
+                else:
+                    agree = (_name_covered(q_name, r_name) if r_kinds or names_must_cover(q_sig.object_family)
+                             else _names_agree(q_name, r_name))
+                if not agree:
+                    return GateStep(
+                        "object_kind", "veto", f"name_mismatch:{' '.join(q_name)}:{' '.join(r_name)}",
+                        f"{q_sig.object_family}: query names it {list(q_name)}, candidate {list(r_name)}",
+                    )
+    elif q_kinds and q_sig.object_family and r_sig.object_family:
+        # A row of another family (the two-ends exemption of the family stage). Where it names a kind
+        # the line's family also knows ("фрезоване" against "разкъртване"), the kinds decide. Where it
+        # names none, it cannot prove the kind the line names - unless the line's family is a WORK
+        # ("разкъртване на настилка"): then the row carries that work in its own operations.
+        comparable = set(r_kinds) & family_kind_ids(q_sig.object_family)
+        if comparable and comparable.isdisjoint(q_kinds):
+            return GateStep(
+                "object_kind", "veto", f"kind_mismatch:{'+'.join(q_kinds)}:{'+'.join(sorted(comparable))}",
+                f"{q_sig.object_family}: query names {list(q_kinds)}, candidate ({r_sig.object_family}) {sorted(comparable)}",
+            )
+        if not comparable and not is_work_family(q_sig.object_family):
+            return GateStep(
+                "object_kind", "veto", f"kind_unproven:{'+'.join(q_kinds)}",
+                f"{q_sig.object_family}: query names {list(q_kinds)}, candidate is of family {r_sig.object_family!r}",
+            )
+    return None
 
 
 def _gate_steps(q_sig: Signature, r_sig: Signature):
@@ -513,6 +698,19 @@ def _gate_steps(q_sig: Signature, r_sig: Signature):
         yield GateStep("attr_conflict", "veto", attr_veto, attr_evidence)
         return
     yield _PASS["attr_conflict"]
+    # One family holds different THINGS: a coupling family holds sleeves, flanges and plugs, a
+    # luminaire family street lanterns and floodlights - and many families hold things the
+    # dictionary has no kind for yet, told apart only by the words that name them.
+    # Operator ruling 2026-12-03 ("питат за круши - слагаме цена на круши"; no more than 5% of the votes
+    # may name the object otherwise): the proof is strict. A line that names a kind takes only rows that
+    # name that kind - a row silent on the kind proves nothing. Where the dictionary knows no kind on
+    # either side, the rows must name the object with the same words (same root); a line that names
+    # only the family itself asks the genus and takes its species.
+    step = object_proof(q_sig, r_sig)
+    if step is not None:
+        yield step
+        return
+    yield _PASS["object_kind"]
     # Same-work proof inside the family: the residual evidence (the words
     # the dictionary could not place) must be subset-compatible in either
     # direction - "изкоп за земно легло" ({земн,легл}) votes on the richer
@@ -621,6 +819,10 @@ _NEAR_RANK = (
     "accessory_scope",
     "work_mismatch",
     "residual_unproven",
+    "name_mismatch",
+    "name_unproven",
+    "kind_unproven",
+    "kind_mismatch",
     "object_location_conflict",
     "attr_conflict",
     "material_uncovered",

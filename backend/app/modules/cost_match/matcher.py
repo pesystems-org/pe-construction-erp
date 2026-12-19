@@ -101,9 +101,24 @@ _DIGIT_HOMOGLYPH_LO = str.maketrans({"0": "о", "3": "з", "4": "ч", "6": "б"}
 _DIGIT_BETWEEN_CYR = re.compile(r"[А-Яа-я][0346][А-Яа-я]")
 _DIGIT_WORD_START = re.compile(r"^[0346][А-Яа-я]")
 _DIGIT_WORD_END = re.compile(r"[А-Яа-я]{2,}[0346]$")
+# "3х4мм2" is three cores of four square millimetres: the Cyrillic "х" between two digits is the
+# multiplication sign, so the digits beside it are numbers. Folded as lookalike letters the token
+# became "зхчмм2" - a word no dictionary holds - and the cable's size left the line.
+_DIGIT_X_DIGIT = re.compile(r"\d[хХ]\d")
+# A space lost between two words, the second one capitalised: "наТабло", "монтажНа". Only inside
+# Cyrillic text and only before a capital that starts a lower-case word, so Latin product names
+# written in camel case and all-caps lines stay as typed.
+_GLUED_WORDS_RE = re.compile(r"(?<=[а-я])(?=[А-Я][а-я]{2,})")
+
+
+def split_glued_words(text: str) -> str:
+    """``наТабло`` -> ``на Табло``: the space a typist dropped between two Cyrillic words."""
+    return _GLUED_WORDS_RE.sub(" ", text) if text else text
 
 
 def _fold_digit_homoglyphs(word: str) -> str:
+    if _DIGIT_X_DIGIT.search(word):
+        return word
     first_cyr = _CYRILLIC_RE.search(word)
     table = _DIGIT_HOMOGLYPH_UP if first_cyr and first_cyr.group(0).isupper() else _DIGIT_HOMOGLYPH_LO
 
@@ -468,7 +483,7 @@ def normalize_text(text: str | None) -> str:
         return ""
     from app.modules.cost_match.bulgarian import deabbreviate
 
-    folded = fold_accents(_strip_example_spans(deabbreviate(text))).lower()
+    folded = fold_accents(_strip_example_spans(deabbreviate(split_glued_words(text)))).lower()
     # A material prefix fused to the diameter mark is two tokens:
     # ``рвсф25``/``pvcф110`` -> ``рвс ф25``/``pvc ф110``.
     folded = _FUSED_MAT_RE.sub(r"\1 \2", folded)
@@ -1422,7 +1437,9 @@ _CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {
     "window": ("window", "fenster", "fenetre", "ventana", "finestra", "janela", "окно", "прозорец", "прозорци", "дограма"),
     "roof": ("roof", "roofing", "dach", "toiture", "cubierta", "tejado", "tetto", "copertura", "кровля", "крыша", "покрив", "покривна"),
     "drywall": ("drywall", "plasterboard", "gipskarton", "trockenbau", "cartongesso", "гипсокартон", "гипскартон", "гипсфазер"),
-    "pipe": ("pipe", "piping", "rohr", "tuyau", "tuberia", "tubo", "tubazione", "труба", "тръба", "тръби", "тръбопровод"),
+    "pipe": ("pipe", "piping", "rohr", "tuyau", "tuberia", "tubo", "tubazione", "труба", "тръба", "тръби", "тръбопровод",
+             # the adjective says the same thing: "тръбна топлоизолация" is insulation of pipes
+             "тръбен", "тръбна", "тръбно", "тръбни"),
     "cable": ("cable", "wiring", "kabel", "cavo", "кабель", "проводка", "кабел", "кабели", "проводник"),
     "sand": ("sand", "sable", "arena", "sabbia", "areia", "песок", "пясък"),
     "aggregate": ("gravel", "aggregate", "kies", "gravier", "grava", "ghiaia", "гравий", "гравии", "щебень", "чакъл", "отсевки", "трошен"),

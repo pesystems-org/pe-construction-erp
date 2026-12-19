@@ -3109,6 +3109,15 @@ class NormAutoApplyRequest(BaseModel):
     # or skipped) so the next chunk never reprocesses them - a skipped
     # line stays un-normed and would otherwise loop forever.
     processed_ids: list[UUID] = Field(default_factory=list, max_length=10000)
+    # Resume from a prior stopped run's checkpoint (skip unchanged skipped lines)
+    # when True; False clears the checkpoint and re-checks all un-normed lines.
+    resume: bool = True
+
+
+class NormAutoJobResolveRequest(BaseModel):
+    """Operator's post-stop choice for a cancelled Авто-нормирай job."""
+
+    action: Literal["keep", "discard"]
 
 
 class NormDraftResourceRow(BaseModel):

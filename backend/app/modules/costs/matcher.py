@@ -1518,7 +1518,7 @@ async def _load_candidates(
         pattern = f"%{tok.lower()}%"
         token_hit = or_(
             _folded(CostItem.description).ilike(pattern),
-            CostItem.code.ilike(pattern),
+            _folded(CostItem.code).ilike(pattern),
         )
         conditions.append(token_hit)
         if _is_identity(tok):

@@ -1129,6 +1129,7 @@ class CostMatchService:
         self.base_repo = CostBaseRepository(session)
         self._spread_cache: dict[tuple[str, str, str], dict[str, float] | None] = {}
         self._precedent_index: dict[tuple[str, str], list[dict[str, Any]]] | None = None
+        self._precedent_indices: dict[Any, dict[tuple[str, str], list[dict[str, Any]]]] = {}
         self._precedent_lock: asyncio.Lock | None = None
 
     # ── creating and scoring a run ──────────────────────────────────────
@@ -1208,23 +1209,28 @@ class CostMatchService:
                 first_row[key] = line
                 todo.append(key)
 
-            async def _score_distinct(key: tuple[str, str, str]) -> tuple[str, str, str]:
-                ln = first_row[key]
-                scored_cache[key] = await self._score_line(
-                    description=ln.description,
-                    unit=ln.unit,
-                    source_ref=ln.source_ref,
-                    run=run,
-                )
-                return key
-
-            # Progress must not wait for the gather: row indices sharing a key
-            # fire as the key completes, so the UI gauge tracks real work
-            # instead of sitting at 0/N through the whole scoring phase.
             rows_of_key: dict[tuple[str, str, str], list[int]] = {}
             for idx0, key in enumerate(keys):
                 rows_of_key.setdefault(key, []).append(idx0 + 1)
+
             if todo:
+                from app.modules.accounts.pricing import allowed_catalog_keys
+
+                pre_allowed = await allowed_catalog_keys(self.session)
+
+                async def _score_distinct(key: tuple[str, str, str]) -> tuple[str, str, str]:
+                    ln = first_row[key]
+                    scored_cache[key] = await self._score_line(
+                        description=ln.description,
+                        unit=ln.unit,
+                        source_ref=ln.source_ref,
+                        run=run,
+                        allowed_catalogs=pre_allowed,
+                        skip_precedent=True,
+                    )
+                    return key
+
+                is_bidder = bool(_run_bidder(run))
                 tasks = [asyncio.ensure_future(_score_distinct(key)) for key in todo]
                 for fut in asyncio.as_completed(tasks):
                     try:
@@ -1235,8 +1241,16 @@ class CostMatchService:
                         continue
                     if on_line_done is not None:
                         scored = scored_cache[key]
-                        for row_index in rows_of_key[key]:
-                            on_line_done(row_index, scored)
+                        will_rescue = (
+                            not is_bidder
+                            and (
+                                scored.get("suggested_rate") is None
+                                or scored.get("tier") == TIER_UNMATCHED
+                            )
+                        )
+                        if not will_rescue:
+                            for row_index in rows_of_key[key]:
+                                on_line_done(row_index, scored)
                     await asyncio.sleep(0)
                 for t, key in zip(tasks, todo):
                     res = t.exception()
@@ -1258,9 +1272,30 @@ class CostMatchService:
                         "suggested_rate": None,
                         "suggested_currency": "",
                     }
-                    if on_line_done is not None:
+                    if is_bidder and on_line_done is not None:
                         for row_index in rows_of_key[key]:
                             on_line_done(row_index, scored_cache[key])
+                if not is_bidder:
+                    unmatched_keys = [
+                        k
+                        for k in todo
+                        if scored_cache[k].get("suggested_rate") is None
+                        or scored_cache[k].get("tier") == TIER_UNMATCHED
+                    ]
+                    if unmatched_keys:
+                        pre_currency = await self._project_currency(run.project_id)
+                        for k in unmatched_keys:
+                            ln = first_row[k]
+                            scored_cache[k] = await self._with_operator_precedent(
+                                scored_cache[k],
+                                ln.description,
+                                ln.unit,
+                                run,
+                                project_currency=pre_currency,
+                            )
+                            if on_line_done is not None:
+                                for row_index in rows_of_key[k]:
+                                    on_line_done(row_index, scored_cache[k])
             for index, line in enumerate(data.lines, start=1):
                 scored = scored_cache[keys[index - 1]]
                 if index <= len(position_ids):
@@ -1379,39 +1414,49 @@ class CostMatchService:
         )
         return sig_hash, unit_key
 
-    async def _operator_precedent_index(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    async def _operator_precedent_index(
+        self, tenant_id: Any = None
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
         """Human-priced positions grouped by canonical signature + unit.
 
-        Built once per service instance on first unmatched line; the scan
-        is one joined SELECT over ``oe_boq_position`` and ``sign`` is
-        lru-cached, so a run pays the cost a single time.
+        Built once per service instance (and tenant scope) on first unmatched line;
+        the scan is one joined SELECT over ``oe_boq_position`` and ``sign`` is
+        lru-cached, so a run pays the cost a single time. Tenant-scoping prevents
+        another tenant's imported BOQs from leaking into this run's precedents.
         """
-        if self._precedent_index is not None:
+        if tenant_id is None and self._precedent_index is not None:
             return self._precedent_index
+        cached = self._precedent_indices.get(tenant_id)
+        if cached is not None:
+            return cached
         if self._precedent_lock is None:
             self._precedent_lock = asyncio.Lock()
         async with self._precedent_lock:
-            if self._precedent_index is not None:
+            if tenant_id is None and self._precedent_index is not None:
                 return self._precedent_index
+            cached = self._precedent_indices.get(tenant_id)
+            if cached is not None:
+                return cached
             from app.modules.boq.models import BOQ, Position
             from app.modules.projects.models import Project
 
-            rows = (
-                await self.session.execute(
-                    select(
-                        Position.id,
-                        Position.description,
-                        Position.unit,
-                        Position.unit_rate,
-                        Position.price_basis,
-                        Position.boq_id,
-                        Project.currency,
-                    )
-                    .join(BOQ, Position.boq_id == BOQ.id)
-                    .join(Project, BOQ.project_id == Project.id)
-                    .where(Position.price_basis.in_(sorted(_HUMAN_BASES)))
+            stmt = (
+                select(
+                    Position.id,
+                    Position.description,
+                    Position.unit,
+                    Position.unit_rate,
+                    Position.price_basis,
+                    Position.boq_id,
+                    Project.currency,
                 )
-            ).all()
+                .join(BOQ, Position.boq_id == BOQ.id)
+                .join(Project, BOQ.project_id == Project.id)
+                .where(Position.price_basis.in_(sorted(_HUMAN_BASES)))
+            )
+            if tenant_id is not None and hasattr(Project, "tenant_id"):
+                stmt = stmt.where(Project.tenant_id == tenant_id)
+            rows = (await self.session.execute(stmt)).all()
             index: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for pos_id, desc, unit, rate_raw, basis, boq_id, currency in rows:
                 rate = _parse_rate(rate_raw)
@@ -1432,14 +1477,32 @@ class CostMatchService:
                         "unit": unit or "",
                     }
                 )
-            self._precedent_index = index
+            self._precedent_indices[tenant_id] = index
+            if tenant_id is None:
+                self._precedent_index = index
             return index
+
+    async def _project_currency(self, project_id: uuid.UUID) -> str:
+        """Fetch only Project.currency without hydrating Project selectin relations."""
+        try:
+            from app.modules.projects.models import Project
+
+            val = (
+                await self.session.execute(
+                    select(Project.currency).where(Project.id == project_id)
+                )
+            ).scalar_one_or_none()
+            return val.strip().upper() if isinstance(val, str) else ""
+        except Exception:
+            return ""
 
     async def _operator_precedent(
         self,
         description: str,
         unit: str,
         run: MatchRun,
+        *,
+        project_currency: str | None = None,
     ) -> dict[str, Any] | None:
         """The best operator precedent for one line, or None.
 
@@ -1450,25 +1513,24 @@ class CostMatchService:
         operators disagreed, so the reviewer sees the disagreement instead
         of inheriting whichever row sorted first.
         """
-        index = await self._operator_precedent_index()
+        index = await self._operator_precedent_index(
+            tenant_id=getattr(run, "tenant_id", None)
+        )
         entries = index.get(self._precedent_sig_key(description, unit or ""))
         if not entries:
             return None
 
-        project_currency = ""
-        try:
-            from app.modules.projects.models import Project
-
-            project = await self.session.get(Project, run.project_id)
-            project_currency = (project.currency or "").strip().upper() if project else ""
-        except Exception:
-            project_currency = ""
+        resolved_currency = (
+            project_currency.strip().upper()
+            if project_currency is not None
+            else await self._project_currency(run.project_id)
+        )
 
         usable = [
             e
             for e in entries
             if not e["currency"]
-            or e["currency"] == project_currency
+            or e["currency"] == resolved_currency
             or e["currency"] in _FIXED_CURRENCY_RATES
         ]
         if not usable:
@@ -1487,7 +1549,7 @@ class CostMatchService:
         rep = min(usable, key=lambda e: abs(e["rate"] - chosen_rate))
         return {
             "rate": chosen_rate,
-            "currency": rep["currency"] or project_currency or "EUR",
+            "currency": rep["currency"] or resolved_currency or "EUR",
             "description": rep["description"],
             "unit": rep["unit"] or unit or "",
             "basis": rep["basis"],
@@ -1503,6 +1565,8 @@ class CostMatchService:
         description: str,
         unit: str,
         run: MatchRun,
+        *,
+        project_currency: str | None = None,
     ) -> dict[str, Any]:
         """Fill the void an unmatched line leaves with operator precedent.
 
@@ -1515,7 +1579,9 @@ class CostMatchService:
         if scored.get("suggested_rate") is not None and scored.get("tier") != TIER_UNMATCHED:
             return scored
         try:
-            prec = await self._operator_precedent(description, unit, run)
+            prec = await self._operator_precedent(
+                description, unit, run, project_currency=project_currency
+            )
         except Exception:
             logger.warning("operator precedent lookup failed", exc_info=True)
             return scored
@@ -1559,6 +1625,9 @@ class CostMatchService:
         unit: str,
         source_ref: str,
         run: MatchRun,
+        allowed_catalogs: Any = ...,
+        project_currency: str | None = None,
+        skip_precedent: bool = False,
     ) -> dict[str, Any]:
         """Retrieve, score and shape one distinct line into result columns.
 
@@ -1603,9 +1672,12 @@ class CostMatchService:
             # Audit phase 3: this account's catalogs (plus the shared market)
             # are the only voters; another account's confirmed prices never
             # enter this cell. None = unrestricted (platform admin / no request).
-            from app.modules.accounts.pricing import allowed_catalog_keys
+            if allowed_catalogs is ...:
+                from app.modules.accounts.pricing import allowed_catalog_keys
 
-            allowed = await allowed_catalog_keys(self.session)
+                allowed = await allowed_catalog_keys(self.session)
+            else:
+                allowed = allowed_catalogs
             pooled = await v2_pool.propose_pooled(description, unit or None, pin_key, allowed)
             if pooled is None:
                 await v2_adapter.ensure_loaded()
@@ -1613,12 +1685,12 @@ class CostMatchService:
                     v2_adapter.propose, description, unit or None, None, pin_key, allowed
                 )
                 pooled = v2_adapter.card_to_scored(card)
-            if pin:
+            if pin or skip_precedent:
                 # A pinned run prices from that company's own offers only -
                 # the operator's precedent is not the company's price.
                 return pooled
             return await self._with_operator_precedent(
-                pooled, description, unit, run
+                pooled, description, unit, run, project_currency=project_currency
             )
 
         _lt = getattr(self, "_line_t", None)
@@ -3475,11 +3547,16 @@ class CostMatchService:
             if not keep_prior:
                 position.confidence = _stamp_confidence(result.confidence, meta)
             return False
-        if result.tier == TIER_NEEDS_REVIEW and any(
-            str(rc).startswith("v2_") for rc in (result.reason_codes or [])
+        _rc_set = {str(rc) for rc in (result.reason_codes or ())}
+        if (
+            result.tier == TIER_NEEDS_REVIEW
+            and "v2_single_voter" in _rc_set
+            and "operator_precedent" not in _rc_set
         ):
             # V2 single_voter: the lone gate-verified voter's observed rate is
-            # the suggestion - no second-opinion median applies.
+            # the suggestion - no second-opinion median applies. Never fires for
+            # diverged lines carrying an unconfirmed operator_precedent.
+            prior_rate_sv = _parse_rate(position.unit_rate)
             applied_rate = (result.suggested_rate or Decimal(0)).quantize(_CONFIDENCE_PLACES)
             if applied_rate > 0:
                 position.unit_rate = format(applied_rate, "f")
@@ -3490,6 +3567,18 @@ class CostMatchService:
                 position.confidence = _stamp_confidence(result.confidence, meta)
                 if isinstance(meta.get("cost_match"), dict):
                     meta["cost_match"]["applied_rate"] = format(applied_rate, "f")
+                carrier_sv = _lone_carrier_row(meta.get("resources"), prior_rate_sv)
+                if carrier_sv is not None or not meta.get("resources"):
+                    meta["resources"] = [
+                        _carrier_replacement(
+                            carrier_sv or {},
+                            rate=applied_rate,
+                            code=result.suggested_code,
+                            description=result.suggested_description,
+                            unit=position.unit,
+                            currency=project_currency or None,
+                        )
+                    ]
                 position.metadata_ = meta
                 return True
             if (position.price_basis or "") in _AUTO_WRITTEN_BASES:
@@ -3498,6 +3587,16 @@ class CostMatchService:
             position.price_basis = BOQ_BASIS_REVIEW
             return False
         if result.tier == TIER_NEEDS_REVIEW:
+            # Unconfirmed operator_precedent or diverged corpus pools stay in
+            # review for a human click — never auto-applied.
+            if "operator_precedent" in _rc_set or "v2_diverged" in _rc_set:
+                if (position.price_basis or "") in _AUTO_WRITTEN_BASES:
+                    position.unit_rate = "0"
+                    position.total = "0"
+                position.price_basis = BOQ_BASIS_REVIEW
+                if not keep_prior:
+                    position.confidence = _stamp_confidence(result.confidence, meta)
+                return False
             # Doctrine #1a / #2: when no literal match exists, if we have
             # verified semantic/hybrid canonized candidates (>=74–80%, same
             # object, no spec or unit conflict), price the line with their
@@ -4165,26 +4264,41 @@ class CostMatchService:
         """
         runs = await self._bill_runs(boq_id)
         boq, positions, covered = await self._bill_positions(boq_id, runs)
+        unpriced_positions = [
+            (position_id, position)
+            for position_id, position in positions.items()
+            if self._rate_empty(position.unit_rate)
+        ]
+        total_unpriced = len(unpriced_positions)
+        if not total_unpriced:
+            return BillQueueResponse(
+                boq_id=boq_id,
+                name=boq.name or "",
+                total=0,
+                offset=offset,
+                limit=limit,
+                items=[],
+            )
+        page_positions = unpriced_positions[offset:offset + limit]
         # A duplicate sibling the reviewer already priced is the strongest
         # evidence for the line - surface it ahead of every corpus offer.
         siblings: dict[uuid.UUID, dict[str, str]] = {}
-        for group in await self.duplicate_groups(boq_id):
-            priced_members = [m for m in group.members if m.priced]
-            for member in group.members:
-                if member.priced or not priced_members or member.position_id in siblings:
-                    continue
-                priced_sibling = priced_members[0]
-                siblings[member.position_id] = {
-                    "position_id": str(priced_sibling.position_id),
-                    "source_ref": priced_sibling.source_ref,
-                    "description": priced_sibling.description,
-                    "unit_rate": priced_sibling.unit_rate,
-                    "kind": group.kind,
-                }
+        if page_positions:
+            for group in await self.duplicate_groups(boq_id):
+                priced_members = [m for m in group.members if m.priced]
+                for member in group.members:
+                    if member.priced or not priced_members or member.position_id in siblings:
+                        continue
+                    priced_sibling = priced_members[0]
+                    siblings[member.position_id] = {
+                        "position_id": str(priced_sibling.position_id),
+                        "source_ref": priced_sibling.source_ref,
+                        "description": priced_sibling.description,
+                        "unit_rate": priced_sibling.unit_rate,
+                        "kind": group.kind,
+                    }
         items: list[BillQueueItem] = []
-        for position_id, position in positions.items():
-            if not self._rate_empty(position.unit_rate):
-                continue
+        for position_id, position in page_positions:
             entries = covered.get(position_id, [])
             pick = self._pick_queue_result(entries) if entries else None
             items.append(BillQueueItem(
@@ -4210,10 +4324,10 @@ class CostMatchService:
         return BillQueueResponse(
             boq_id=boq_id,
             name=boq.name or "",
-            total=len(items),
+            total=total_unpriced,
             offset=offset,
             limit=limit,
-            items=items[offset:offset + limit],
+            items=items,
         )
 
     async def duplicate_groups(self, boq_id: uuid.UUID) -> list[DuplicateGroup]:

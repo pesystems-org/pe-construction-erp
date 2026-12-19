@@ -20,8 +20,9 @@ from app.modules.boq.schemas import NormAutoApplyRequest
 
 
 class _Result:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], scalar_val: Any = None) -> None:
         self._rows = rows
+        self._scalar = scalar_val
 
     def mappings(self) -> "_Result":
         return self
@@ -29,13 +30,38 @@ class _Result:
     def all(self) -> list[dict[str, Any]]:
         return self._rows
 
+    def scalar(self) -> Any:
+        return self._scalar
+
 
 class _RequestSession:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], boq_meta: dict[str, Any] | None = None) -> None:
         self._rows = rows
+        self._boq_meta = boq_meta if boq_meta is not None else {}
+        self.restored: dict[str, dict[str, Any]] = {}
 
-    async def execute(self, *_a: Any, **_k: Any) -> _Result:
+    async def execute(self, stmt: Any, params: dict[str, Any] | None = None, **_k: Any) -> _Result:
+        import json as _json
+
+        sql = str(stmt)
+        if "SELECT metadata FROM oe_boq_boq" in sql:
+            return _Result([], dict(self._boq_meta))
+        if "UPDATE oe_boq_boq SET metadata" in sql and params:
+            self._boq_meta.clear()
+            self._boq_meta.update(_json.loads(params["md"]))
+            return _Result([])
+        if "UPDATE oe_boq_position SET metadata" in sql and params:
+            pid = str(params["id"])
+            md = _json.loads(params["md"])
+            self.restored[pid] = md
+            for r in self._rows:
+                if str(r["id"]) == pid:
+                    r["metadata"] = md
+            return _Result([])
         return _Result(self._rows)
+
+    async def commit(self) -> None:
+        return None
 
 
 class _LaneSession:
@@ -203,16 +229,41 @@ class _JobSession(_LaneSession):
     """Lane + chunk session in one: the job's chunk session reads the bill, lanes commit lines."""
 
     rows: list[dict[str, Any]] = []
+    boq_meta: dict[str, Any] = {}
 
-    async def execute(self, *_a: Any, **_k: Any) -> _Result:
+    async def execute(self, stmt: Any, params: dict[str, Any] | None = None, **_k: Any) -> _Result:
+        import json as _json
+
+        sql = str(stmt)
+        if "SELECT metadata FROM oe_boq_boq" in sql:
+            return _Result([], dict(self.boq_meta))
+        if "UPDATE oe_boq_boq SET metadata" in sql and params:
+            self.boq_meta.clear()
+            self.boq_meta.update(_json.loads(params["md"]))
+            return _Result([])
+        if "UPDATE oe_boq_position SET metadata" in sql and params:
+            pid = str(params["id"])
+            md = _json.loads(params["md"])
+            for r in self.rows:
+                if str(r["id"]) == pid:
+                    r["metadata"] = md
+            return _Result([])
         return _Result(self.rows)
 
 
-def _job_env(monkeypatch: pytest.MonkeyPatch, fakes: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+def _job_env(
+    monkeypatch: pytest.MonkeyPatch,
+    fakes: dict[str, Any],
+    rows: list[dict[str, Any]],
+    boq_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from app import database
 
+    meta = boq_meta if boq_meta is not None else {}
     _JobSession.rows = rows
+    _JobSession.boq_meta = meta
     monkeypatch.setattr(database, "async_session_factory", lambda: _JobSession(fakes["log"]))
+    return meta
 
 
 def test_job_runs_every_chunk_holds_the_bill_and_releases_it(monkeypatch: pytest.MonkeyPatch, fakes: dict[str, Any]) -> None:
@@ -258,28 +309,114 @@ def test_job_refuses_while_a_match_holds_the_bill(monkeypatch: pytest.MonkeyPatc
         bulk_lock.release(boq, token)
 
 
-def test_cancel_stops_after_the_current_chunk_and_items_page(monkeypatch: pytest.MonkeyPatch, fakes: dict[str, Any]) -> None:
+def test_cancel_stops_promptly_mid_chunk_and_supports_keep_discard_and_resume(
+    monkeypatch: pytest.MonkeyPatch, fakes: dict[str, Any]
+) -> None:
+    """Clicking Stop halts lanes mid-chunk (< 200 lines), prompts Keep vs Discard,
+    restores metadata on Discard, and resumes from the saved checkpoint on Keep."""
     from app.modules.boq import bulk_lock
+    from app.modules.boq.schemas import NormAutoJobResolveRequest
 
     rows = _rows(1000)
-    _job_env(monkeypatch, fakes, rows)
+    boq_meta = _job_env(monkeypatch, fakes, rows)
     boq = uuid.uuid4()
     req = NormAutoApplyRequest(confirm=True, scale_confirm=False, min_score=0.8, limit=500)
 
-    async def go() -> dict[str, Any]:
-        out = await R.start_auto_norm_job(boq, req, "u", {"role": "admin"}, _RequestSession(rows))
-        jid = uuid.UUID(out["job_id"])
-        while R._AUTO_NORM_JOBS[jid]["processed"] == 0:
-            await asyncio.sleep(0)
-        await R.cancel_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows))
-        await asyncio.gather(*list(R._AUTO_NORM_TASKS))
-        return await R.get_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows), items_from=10)
+    # Mark applied rows in our fake rows table so subsequent resume sees them as normed.
+    orig_apply = R.apply_position_norm_analysis
 
-    final = asyncio.run(go())
-    assert final["status"] == "cancelled"
-    assert 0 < final["processed"] < 1000
-    assert final["items_from"] == 10 and len(final["items"]) == final["items_total"] - 10
+    async def _apply_mutating(position_id: uuid.UUID, *a: Any, **k: Any) -> dict[str, Any]:
+        for r in rows:
+            if str(r["id"]) == str(position_id):
+                r["metadata"] = {"norm_jifwr": "8101402210", "orig": False}
+        return await orig_apply(position_id, *a, **k)
+
+    monkeypatch.setattr(R, "apply_position_norm_analysis", _apply_mutating)
+
+    async def go_stop_and_keep() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        out = await R.start_auto_norm_job(boq, req, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        jid = uuid.UUID(out["job_id"])
+        while R._AUTO_NORM_JOBS[jid]["applied"] < 15:
+            await asyncio.sleep(0)
+        await R.cancel_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        await asyncio.gather(*list(R._AUTO_NORM_TASKS))
+        stopped = await R.get_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows, boq_meta), items_from=10)
+        # Re-attaching while awaiting decision still surfaces the stopped job
+        active = await R.get_active_auto_norm_job(boq, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        assert active["job_id"] == stopped["job_id"] and active["awaiting_decision"] is True
+        kept = await R.resolve_auto_norm_job(
+            boq, jid, NormAutoJobResolveRequest(action="keep"), "u", {"role": "admin"}, _RequestSession(rows, boq_meta)
+        )
+        cp = await R.get_auto_norm_checkpoint(boq, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        return stopped, kept, cp, active
+
+    stopped, kept, cp, _ = asyncio.run(go_stop_and_keep())
+    assert stopped["status"] == "cancelled"
+    assert stopped["awaiting_decision"] is True
+    assert 0 < stopped["processed"] < 200  # halted mid-chunk, never waited for 200 lines
+    assert stopped["items_from"] == 10 and len(stopped["items"]) == stopped["items_total"] - 10
     assert bulk_lock.holder(boq) is None
+    assert kept["resolution"] == "kept" and kept["awaiting_decision"] is False
+    assert cp["has_checkpoint"] is True
+    assert cp["skipped_count"] == stopped["skipped"]
+    assert cp["remaining_resume"] == 1000 - stopped["applied"] - stopped["skipped"]
+
+    # Now resume: skipped lines from the stopped pass are NOT re-processed!
+    resumed_calls_before = len(fakes["applied"])
+
+    async def go_resume() -> dict[str, Any]:
+        out = await R.start_auto_norm_job(boq, req, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        jid = uuid.UUID(out["job_id"])
+        await asyncio.gather(*list(R._AUTO_NORM_TASKS))
+        return await R.get_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+
+    resumed = asyncio.run(go_resume())
+    assert resumed["status"] == "done"
+    assert resumed["processed"] == cp["remaining_resume"]
+    assert resumed["applied"] + stopped["applied"] == 800  # 1000 rows minus 200 unpriced
+    assert len(fakes["applied"]) - resumed_calls_before == resumed["applied"]
+    assert "auto_norm_checkpoint" not in boq_meta  # cleared after full completion
+
+
+def test_cancel_and_discard_restores_prior_metadata_and_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, fakes: dict[str, Any]
+) -> None:
+    from app.modules.boq.schemas import NormAutoJobResolveRequest
+
+    rows = _rows(120)
+    for r in rows:
+        r["metadata"] = {"pre_existing_key": f"keep-{r['ordinal']}"}
+    boq_meta = _job_env(monkeypatch, fakes, rows)
+    boq = uuid.uuid4()
+    req = NormAutoApplyRequest(confirm=True, scale_confirm=False, min_score=0.8, limit=500)
+    orig_apply = R.apply_position_norm_analysis
+
+    async def _apply_mutating(position_id: uuid.UUID, *a: Any, **k: Any) -> dict[str, Any]:
+        for r in rows:
+            if str(r["id"]) == str(position_id):
+                r["metadata"] = {**r["metadata"], "norm_jifwr": "8101402210"}
+        return await orig_apply(position_id, *a, **k)
+
+    monkeypatch.setattr(R, "apply_position_norm_analysis", _apply_mutating)
+
+    async def go() -> tuple[dict[str, Any], dict[str, Any]]:
+        out = await R.start_auto_norm_job(boq, req, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        jid = uuid.UUID(out["job_id"])
+        while R._AUTO_NORM_JOBS[jid]["applied"] < 12:
+            await asyncio.sleep(0)
+        await R.cancel_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        await asyncio.gather(*list(R._AUTO_NORM_TASKS))
+        stopped = await R.get_auto_norm_job(boq, jid, "u", {"role": "admin"}, _RequestSession(rows, boq_meta))
+        disc = await R.resolve_auto_norm_job(
+            boq, jid, NormAutoJobResolveRequest(action="discard"), "u", {"role": "admin"}, _RequestSession(rows, boq_meta)
+        )
+        return stopped, disc
+
+    stopped, disc = asyncio.run(go())
+    assert stopped["applied"] >= 12
+    assert disc["resolution"] == "discarded" and disc["applied"] == 0 and disc["awaiting_decision"] is False
+    assert all("norm_jifwr" not in r["metadata"] and r["metadata"]["pre_existing_key"].startswith("keep-") for r in rows)
+    assert "auto_norm_checkpoint" not in boq_meta
 
 
 # ── 2026-12-03: a size-conflicted analysis is never auto-applied ─────────────────────────────

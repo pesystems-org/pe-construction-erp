@@ -13,7 +13,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import String, and_, case, cast, func, or_, select, text, update
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.util import identity_key
@@ -1010,13 +1010,13 @@ class CostItemRepository:
                 # keep gating, so a genuinely unmatched line still returns
                 # honest empty.
                 while ident_clauses:
-                    probe = select(func.count()).select_from(
-                        base.where(*ident_clauses).subquery()
+                    probe = (
+                        base.where(*ident_clauses)
+                        .with_only_columns(literal(1))
+                        .limit(1)
                     )
-                    cnt = (
-                        await self.session.execute(probe)
-                    ).scalar_one()
-                    if cnt > 0 or len(ident_clauses) == 1:
+                    hit = (await self.session.execute(probe)).first()
+                    if hit is not None or len(ident_clauses) == 1:
                         break
                     ident_clauses.pop()
                 base = base.where(*ident_clauses)

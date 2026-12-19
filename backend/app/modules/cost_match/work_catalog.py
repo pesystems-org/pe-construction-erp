@@ -35,6 +35,8 @@ def _ensure_fresh_catalog() -> None:
         concept_patterns.cache_clear()
         compiled_concept_patterns.cache_clear()
         compiled_definition_patterns.cache_clear()
+        compiled_kind_patterns.cache_clear()
+        _one_work_index.cache_clear()
         compiled_context_op_patterns.cache_clear()
         notation.cache_clear()
         canonical_work.cache_clear()
@@ -51,6 +53,25 @@ class WorkDefinition:
     id: str
     object_patterns: tuple[str, ...]
     notation: tuple[dict[str, Any], ...]
+    # The different THINGS one family holds (a coupling family holds sleeves, flanges, plugs ...):
+    # ``(kind_id, pattern)``. Two rows of the family that both name a kind and share none are
+    # different objects; a row that names no kind is the genus.
+    kinds: tuple[tuple[str, str], ...] = ()
+    # "first": the kind named FIRST in the line is the line's kind (the head noun decides - "връзка
+    # с тръби" is a connection, "засипване на изкопи" a fill); default: every kind named counts.
+    kind_mode: str = "all"
+    # The kind of a row the family took without any naming word (by material and bore alone).
+    default_kind: str | None = None
+    # Families whose rows may be THE SAME WORK as this family's, read from the other end of the phrase
+    # ("фаянсова облицовка" is tiling, "облицовка от фаянсови плочки" cladding). Reviewed pairs only.
+    one_work_with: tuple[str, ...] = ()
+    # The family names a work done TO a thing, not a thing ("разкъртване на ..."): the thing it is
+    # done to sits in the same line, so a row of that thing's family may be the same work.
+    work_family: bool = False
+    # "all": every naming word of the line must be named by the row. For families whose words ARE the
+    # identity (a plant species is not proven by a row that names only its genus). Default "either":
+    # one side's words found on the other.
+    name_mode: str = "either"
 
 
 @dataclass(frozen=True)
@@ -85,7 +106,51 @@ def catalog() -> dict[str, Any]:
 def definitions() -> dict[str, WorkDefinition]:
     data = catalog()
     return {entry['id']: WorkDefinition(entry['id'], tuple(entry['object_patterns']),
-                                         tuple(entry['notation'])) for entry in data['families']}
+                                         tuple(entry['notation']),
+                                         tuple((k['id'], k['pattern']) for k in entry.get('kinds', ())),
+                                         entry.get('kind_mode', 'all'), entry.get('default_kind'),
+                                         tuple(entry.get('one_work_with', ())),
+                                         bool(entry.get('work_family', False)),
+                                         entry.get('name_mode', 'either'))
+            for entry in data['families']}
+
+
+@lru_cache(maxsize=1)
+def _one_work_index() -> tuple[frozenset[frozenset[str]], frozenset[str]]:
+    defs = definitions()
+    pairs = frozenset(frozenset((name, other)) for name, d in defs.items() for other in d.one_work_with)
+    return pairs, frozenset(name for name, d in defs.items() if d.work_family)
+
+
+def may_be_one_work(family_a: str, family_b: str) -> bool:
+    """Two different families whose rows may still be one work: a reviewed pair, or one of them is a
+    work done to things (demolition) rather than a thing."""
+    pairs, work_families = _one_work_index()
+    return (family_a in work_families or family_b in work_families
+            or frozenset((family_a, family_b)) in pairs)
+
+
+def is_work_family(family: str) -> bool:
+    return family in _one_work_index()[1]
+
+
+def names_must_cover(family: str) -> bool:
+    """True where the row must name every naming word of the line (``name_mode: all``)."""
+    defn = definitions().get(family)
+    return bool(defn) and defn.name_mode == "all"
+
+
+def names_are_species(family: str) -> bool:
+    """True where the Latin-script naming words are a species name the row must carry in full, while
+    the other naming words compare as in any family (``name_mode: species`` - plants)."""
+    defn = definitions().get(family)
+    return bool(defn) and defn.name_mode == "species"
+
+
+def family_kind_ids(family: str) -> frozenset[str]:
+    """The kind ids a family declares (empty for a family with no kinds)."""
+    defn = definitions().get(family)
+    return frozenset(kind for kind, _pattern in defn.kinds) if defn else frozenset()
 
 
 @lru_cache(maxsize=1)
@@ -281,6 +346,26 @@ def compiled_definition_patterns() -> dict[str, tuple[re.Pattern[str], ...]]:
         name: tuple(re.compile(p, re.I) for p in defn.object_patterns)
         for name, defn in definitions().items()
     }
+
+
+@lru_cache(maxsize=1)
+def compiled_kind_patterns() -> dict[str, tuple[tuple[str, re.Pattern[str]], ...]]:
+    """``family -> ((kind_id, compiled pattern), ...)`` for the families that declare kinds."""
+    return {
+        name: tuple((kind, re.compile(pattern, re.I)) for kind, pattern in defn.kinds)
+        for name, defn in definitions().items() if defn.kinds
+    }
+
+
+def kinds_named(family: str, main: str) -> frozenset[str]:
+    """The kinds of ``family`` that ``main`` (a normalized head clause) names - the one reading of a kind,
+    for ``parse_work`` and for a lane that has to read a candidate's kind without the whole parse.
+    ``kind_mode: first`` keeps the earliest hit; no default kind is supplied here."""
+    hits = [(m.start(), kind) for kind, pattern in compiled_kind_patterns().get(family, ())
+            if (m := pattern.search(main))]
+    if hits and definitions()[family].kind_mode == 'first':
+        hits = [min(hits)]
+    return frozenset(kind for _pos, kind in hits)
 
 
 @lru_cache(maxsize=1)

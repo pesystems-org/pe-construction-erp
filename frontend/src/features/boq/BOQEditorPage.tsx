@@ -92,7 +92,7 @@ import { ImportPreviewDialog } from './ImportPreviewDialog';
 import { BOQFilterBar, type BoqFilterKind } from './BOQFilterBar';
 import { BOQOutline } from './BOQOutline';
 import type { TenderPackageRef } from './api';
-import type { NormAutoJob, NormAutoApplyItem } from './api';
+import type { NormAutoCheckpoint, NormAutoJob, NormAutoApplyItem } from './api';
 import { pollSleep } from '@/features/cost-match/api';
 import { boqGuide } from './boqGuide';
 import { isTextEntryElement, resolveBoqShortcut } from './boqShortcuts';
@@ -3355,12 +3355,20 @@ export function BOQEditorPage() {
   const [autoNorm, setAutoNorm] = useState<{
     open: boolean;
     running: boolean;
+    stopping: boolean;
+    awaitingDecision: boolean;
+    resolving: boolean;
+    resolution: 'kept' | 'discarded' | null;
+    decisionJobId: string | null;
     armScale: boolean;
     applied: number;
     scaled: number;
     skipped: number;
     processed: number;
+    candidates: number | null;
     remaining: number | null;
+    lastOrdinal: string | null;
+    checkpoint: NormAutoCheckpoint | null;
     done: boolean;
     error: string | null;
     items: {
@@ -3375,12 +3383,20 @@ export function BOQEditorPage() {
   }>({
     open: false,
     running: false,
+    stopping: false,
+    awaitingDecision: false,
+    resolving: false,
+    resolution: null,
+    decisionJobId: null,
     armScale: true,
     applied: 0,
     scaled: 0,
     skipped: 0,
     processed: 0,
+    candidates: null,
     remaining: null,
+    lastOrdinal: null,
+    checkpoint: null,
     done: false,
     error: null,
     items: [],
@@ -3443,32 +3459,51 @@ export function BOQEditorPage() {
         items.push(...job.items);
         setAutoNorm((s) => ({
           ...s,
+          stopping: Boolean(job.cancel_requested) && job.status === 'running',
           applied: job.applied,
           scaled: job.scaled_to_kcc,
           skipped: job.skipped,
           processed: job.processed,
+          candidates: job.candidates,
           remaining: job.remaining,
+          lastOrdinal: job.last_ordinal ?? s.lastOrdinal,
           items: [...items],
         }));
         if (job.status !== 'running') return job;
-        await pollSleep(1500, ctrl.signal);
+        await pollSleep(800, ctrl.signal);
       }
     },
     [],
   );
 
-  const runAutoNorm = useCallback(async (attachJobId?: string) => {
+  const loadAutoNormCheckpoint = useCallback(async (boqId: string) => {
+    try {
+      const cp = await boqApi.getAutoNormCheckpoint(boqId, 0.8);
+      setAutoNorm((s) => ({ ...s, checkpoint: cp }));
+    } catch {
+      /* optional checkpoint read - idle state works without it */
+    }
+  }, []);
+
+  const runAutoNorm = useCallback(async (attachJobId?: string, resume = true) => {
     if (!boq) return;
     setAutoNorm((s) => ({
       ...s,
       open: true,
       running: true,
+      stopping: false,
+      awaitingDecision: false,
+      resolving: false,
+      resolution: null,
+      decisionJobId: null,
       error: null,
       done: false,
       applied: 0,
       scaled: 0,
       skipped: 0,
       processed: 0,
+      candidates: null,
+      lastOrdinal: null,
       items: [],
     }));
     try {
@@ -3480,6 +3515,7 @@ export function BOQEditorPage() {
             scale_confirm: autoNorm.armScale,
             min_score: 0.8,
             limit: 500,
+            resume,
           })
         ).job_id;
       const job = await followAutoNormJob(boq.id, jobId);
@@ -3487,8 +3523,41 @@ export function BOQEditorPage() {
       if (job.status === 'failed') {
         throw new Error(job.error || 'Авто-нормирай failed');
       }
+      if (job.status === 'cancelled') {
+        if (job.awaiting_decision) {
+          setAutoNorm((s) => ({
+            ...s,
+            running: false,
+            stopping: false,
+            awaitingDecision: true,
+            decisionJobId: job.job_id,
+            done: false,
+          }));
+          return;
+        }
+        setAutoNorm((s) => ({
+          ...s,
+          running: false,
+          stopping: false,
+          awaitingDecision: false,
+          resolution: job.resolution ?? 'kept',
+          done: true,
+        }));
+        void loadAutoNormCheckpoint(boq.id);
+        queryClient.invalidateQueries({ queryKey: ['boq'] });
+        return;
+      }
       const applied = job.applied;
-      setAutoNorm((s) => ({ ...s, running: false, done: true, remaining: 0 }));
+      setAutoNorm((s) => ({
+        ...s,
+        running: false,
+        stopping: false,
+        awaitingDecision: false,
+        resolution: null,
+        checkpoint: null,
+        done: true,
+        remaining: 0,
+      }));
       queryClient.invalidateQueries({ queryKey: ['boq'] });
       // Hidden-evidence guard: the batch just stamped resource decompositions,
       // but a sticky split-view preference can hide the pills that display
@@ -3528,23 +3597,59 @@ export function BOQEditorPage() {
       setAutoNorm((s) => ({
         ...s,
         running: false,
+        stopping: false,
         error: getErrorMessage(e),
       }));
     }
-  }, [boq, autoNorm.armScale, queryClient, resourceSplitMode, addToast, t, followAutoNormJob]);
+  }, [boq, autoNorm.armScale, queryClient, resourceSplitMode, addToast, t, followAutoNormJob, loadAutoNormCheckpoint]);
 
   const stopAutoNorm = useCallback(async () => {
     const jobId = autoNormJobId.current;
     if (!boq || !jobId) return;
+    setAutoNorm((s) => ({ ...s, stopping: true, error: null }));
     try {
       await boqApi.cancelAutoNormJob(boq.id, jobId);
     } catch (e) {
-      setAutoNorm((s) => ({ ...s, error: getErrorMessage(e) }));
+      setAutoNorm((s) => ({ ...s, stopping: false, error: getErrorMessage(e) }));
     }
   }, [boq]);
 
-  // Re-attach after a refresh / on return to the bill: a job still running on the server
-  // reopens the dialog with its live progress instead of looking like nothing happened.
+  const resolveAutoNorm = useCallback(
+    async (action: 'keep' | 'discard') => {
+      const jobId = autoNorm.decisionJobId;
+      if (!boq || !jobId) return;
+      setAutoNorm((s) => ({ ...s, resolving: true, error: null }));
+      try {
+        const res = await boqApi.resolveAutoNormJob(boq.id, jobId, action);
+        setAutoNorm((s) => ({
+          ...s,
+          resolving: false,
+          awaitingDecision: false,
+          decisionJobId: null,
+          resolution: res.resolution ?? (action === 'keep' ? 'kept' : 'discarded'),
+          applied: res.applied,
+          scaled: res.scaled_to_kcc,
+          items: action === 'discard' ? [] : s.items,
+          done: true,
+        }));
+        queryClient.invalidateQueries({ queryKey: ['boq'] });
+        void loadAutoNormCheckpoint(boq.id);
+      } catch (e) {
+        setAutoNorm((s) => ({ ...s, resolving: false, error: getErrorMessage(e) }));
+      }
+    },
+    [boq, autoNorm.decisionJobId, queryClient, loadAutoNormCheckpoint],
+  );
+
+  // Refresh saved checkpoint whenever the modal opens in idle state.
+  useEffect(() => {
+    if (autoNorm.open && !autoNorm.running && !autoNorm.awaitingDecision && boq?.id) {
+      void loadAutoNormCheckpoint(boq.id);
+    }
+  }, [autoNorm.open, autoNorm.running, autoNorm.awaitingDecision, boq?.id, loadAutoNormCheckpoint]);
+
+  // Re-attach after a refresh / on return to the bill: a job still running or awaiting
+  // Keep-vs-Discard decision reopens the dialog so no stopped run is left ambiguous.
   const boqIdForAutoNorm = boq?.id;
   useEffect(() => {
     if (!boqIdForAutoNorm) return;
@@ -3554,8 +3659,28 @@ export function BOQEditorPage() {
     Promise.resolve()
       .then(() => boqApi.getActiveAutoNormJob(boqIdForAutoNorm))
       .then((job) => {
-        if (!gone && job.status === 'running' && autoNormJobId.current === null) {
+        if (gone) return;
+        if (job.status === 'running' && autoNormJobId.current === null) {
           void runAutoNorm(job.job_id);
+        } else if (job.status === 'cancelled' && job.awaiting_decision) {
+          setAutoNorm((s) => ({
+            ...s,
+            open: true,
+            running: false,
+            stopping: false,
+            awaitingDecision: true,
+            decisionJobId: job.job_id,
+            applied: job.applied,
+            scaled: job.scaled_to_kcc,
+            skipped: job.skipped,
+            processed: job.processed,
+            candidates: job.candidates,
+            remaining: job.remaining,
+            lastOrdinal: job.last_ordinal ?? null,
+            items: job.items,
+            done: false,
+            error: null,
+          }));
         }
       })
       .catch(() => {
@@ -6978,7 +7103,12 @@ export function BOQEditorPage() {
       {autoNorm.open && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center"
-          onClick={() => !autoNorm.running && setAutoNorm((s) => ({ ...s, open: false }))}
+          onClick={() =>
+            !autoNorm.running &&
+            !autoNorm.awaitingDecision &&
+            !autoNorm.resolving &&
+            setAutoNorm((s) => ({ ...s, open: false }))
+          }
         >
           <div className="absolute inset-0 bg-black/30 backdrop-blur-[2px]" />
           <div
@@ -7004,16 +7134,30 @@ export function BOQEditorPage() {
               </div>
               <button
                 type="button"
-                disabled={autoNorm.running}
+                disabled={autoNorm.running || autoNorm.awaitingDecision || autoNorm.resolving}
                 onClick={() => setAutoNorm((s) => ({ ...s, open: false }))}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-content-tertiary hover:bg-surface-secondary"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-content-tertiary hover:bg-surface-secondary disabled:opacity-40"
               >
                 <X size={16} />
               </button>
             </div>
 
-            {!autoNorm.done && !autoNorm.running && (
+            {!autoNorm.done && !autoNorm.running && !autoNorm.awaitingDecision && (
               <div className="mt-4 space-y-4">
+                {autoNorm.checkpoint?.has_checkpoint && autoNorm.checkpoint.remaining_resume > 0 && (
+                  <div className="rounded-md border border-oe-blue/40 bg-oe-blue/10 px-3 py-2.5 text-xs text-content-primary space-y-1">
+                    <div className="font-semibold text-oe-blue">
+                      Предишно пускане беше спряно
+                      {autoNorm.checkpoint.last_ordinal ? ` на ред #${autoNorm.checkpoint.last_ordinal}` : ''}
+                    </div>
+                    <div className="text-content-secondary tabular-nums">
+                      Остават <strong>{autoNorm.checkpoint.remaining_resume}</strong> необработени реда
+                      {autoNorm.checkpoint.skipped_count > 0
+                        ? ` (${autoNorm.checkpoint.skipped_count} вече пропуснати ще бъдат прескочени, освен ако не сте ги редактирали).`
+                        : '.'}
+                    </div>
+                  </div>
+                )}
                 {existingNormedLines.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
@@ -7067,7 +7211,7 @@ export function BOQEditorPage() {
                     })}
                   </span>
                 </label>
-                <div className="flex items-center justify-end gap-2">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -7075,24 +7219,56 @@ export function BOQEditorPage() {
                   >
                     {t('common.cancel', { defaultValue: 'Отказ' })}
                   </Button>
+                  {autoNorm.checkpoint?.has_checkpoint && autoNorm.checkpoint.skipped_count > 0 && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void runAutoNorm(undefined, false)}
+                    >
+                      Провери и пропуснатите ({autoNorm.checkpoint.remaining_all})
+                    </Button>
+                  )}
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={() => void runAutoNorm()}
+                    onClick={() => void runAutoNorm(undefined, true)}
                   >
                     <CheckCircle size={14} className="mr-1" />
-                    {t('boq.auto_norm_confirm', { defaultValue: 'Потвърди и стартирай' })}
+                    {autoNorm.checkpoint?.has_checkpoint && autoNorm.checkpoint.remaining_resume > 0
+                      ? `Продължи откъдето спря (${autoNorm.checkpoint.remaining_resume})`
+                      : t('boq.auto_norm_confirm', { defaultValue: 'Потвърди и стартирай' })}
                   </Button>
                 </div>
               </div>
             )}
 
             {autoNorm.running && (
-              <div className="mt-5 space-y-2">
-                <div className="flex items-center gap-2 text-sm text-content-secondary">
-                  <Loader2 size={15} className="animate-spin text-oe-blue" />
-                  {t('boq.auto_norm_running', { defaultValue: 'Нормиране…' })}
+              <div className="mt-5 space-y-2.5">
+                <div className="flex items-center justify-between text-sm text-content-secondary">
+                  <span className="inline-flex items-center gap-2">
+                    <Loader2 size={15} className="animate-spin text-oe-blue" />
+                    {autoNorm.stopping
+                      ? 'Спиране след текущия ред…'
+                      : t('boq.auto_norm_running', { defaultValue: 'Нормиране…' })}
+                  </span>
+                  {autoNorm.candidates != null && autoNorm.candidates > 0 && (
+                    <span className="text-xs font-semibold tabular-nums text-content-tertiary">
+                      {Math.min(100, Math.round((autoNorm.processed / autoNorm.candidates) * 100))}%
+                      {' · '}
+                      {autoNorm.processed}/{autoNorm.candidates}
+                    </span>
+                  )}
                 </div>
+                {autoNorm.candidates != null && autoNorm.candidates > 0 && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
+                    <div
+                      className="h-full rounded-full bg-oe-blue transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.round((autoNorm.processed / autoNorm.candidates) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                )}
                 <div className="text-sm tabular-nums text-content-secondary">
                   {t('boq.auto_norm_progress', {
                     defaultValue:
@@ -7107,11 +7283,62 @@ export function BOQEditorPage() {
                   <span className="text-xs text-content-tertiary">
                     {t('boq.auto_norm_server_job', {
                       defaultValue:
-                        'Работи на сървъра - може да затворите страницата; приложените редове се записват веднага.',
+                        'Работи на сървъра - можете да спрете по всяко време и да изберете дали да запазите направеното.',
                     })}
                   </span>
-                  <Button variant="secondary" size="sm" onClick={() => void stopAutoNorm()}>
-                    {t('boq.auto_norm_stop', { defaultValue: 'Спри' })}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={autoNorm.stopping}
+                    onClick={() => void stopAutoNorm()}
+                  >
+                    {autoNorm.stopping ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 size={13} className="animate-spin" />
+                        Спиране…
+                      </span>
+                    ) : (
+                      t('boq.auto_norm_stop', { defaultValue: 'Спри' })
+                    )}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {autoNorm.awaitingDecision && (
+              <div className="mt-5 space-y-4">
+                <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3.5 py-3 text-sm text-amber-900 dark:text-amber-200 space-y-1.5">
+                  <div className="font-semibold">
+                    Процесът е спрян{autoNorm.lastOrdinal ? ` на ред #${autoNorm.lastOrdinal}` : ''}
+                  </div>
+                  <div className="text-xs tabular-nums">
+                    Обработени: <strong>{autoNorm.processed}</strong> · Приложени до момента:{' '}
+                    <strong>{autoNorm.applied}</strong> · Пропуснати: <strong>{autoNorm.skipped}</strong>
+                    {autoNorm.remaining != null ? ` · Остават: ${autoNorm.remaining}` : ''}
+                  </div>
+                  <div className="text-xs">
+                    Искате ли да запазите вече приложените <strong>{autoNorm.applied}</strong> реда? При
+                    запазване следващото стартиране ще продължи директно откъдето спря.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={autoNorm.resolving}
+                    onClick={() => void resolveAutoNorm('discard')}
+                    className="border-red-500/40 text-red-700 hover:bg-red-500/10 dark:text-red-300"
+                  >
+                    {autoNorm.resolving ? 'Обработка…' : `Отмени промените (върни ${autoNorm.applied})`}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={autoNorm.resolving}
+                    onClick={() => void resolveAutoNorm('keep')}
+                  >
+                    <CheckCircle size={14} className="mr-1" />
+                    {autoNorm.resolving ? 'Запазване…' : `Запази направеното (${autoNorm.applied} реда)`}
                   </Button>
                 </div>
               </div>
@@ -7119,16 +7346,29 @@ export function BOQEditorPage() {
 
             {autoNorm.done && (
               <div className="mt-5 space-y-3">
-                <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm font-medium text-emerald-700 dark:text-emerald-300">
-                  {t('boq.auto_norm_done', {
-                    defaultValue:
-                      'Готово: {{a}} реда с приложена норма/анализ, {{s}} приведени към КСС цена, {{k}} пропуснати за ръчен преглед.',
-                    a: autoNorm.applied,
-                    s: autoNorm.scaled,
-                    k: autoNorm.skipped,
-                  })}
-                </div>
-                {(autoNorm.items.length > 0 || existingNormedLines.length > 0) && (
+                {autoNorm.resolution === 'discarded' ? (
+                  <div className="rounded-md border border-border-light bg-surface-secondary px-3 py-2.5 text-sm font-medium text-content-primary">
+                    Промените от спряното пускане бяха отменени — редовете са върнати към състоянието преди старта.
+                  </div>
+                ) : autoNorm.resolution === 'kept' ? (
+                  <div className="rounded-md border border-oe-blue/40 bg-oe-blue/10 px-3 py-2.5 text-sm font-medium text-oe-blue">
+                    Спряно и запазено: {autoNorm.applied} реда с приложена норма/анализ, {autoNorm.skipped} пропуснати.
+                    {autoNorm.remaining != null && autoNorm.remaining > 0
+                      ? ` Остават ${autoNorm.remaining} реда — следващото пускане ще продължи откъдето спря.`
+                      : ''}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm font-medium text-emerald-700 dark:text-emerald-300">
+                    {t('boq.auto_norm_done', {
+                      defaultValue:
+                        'Готово: {{a}} реда с приложена норма/анализ, {{s}} приведени към КСС цена, {{k}} пропуснати за ръчен преглед.',
+                      a: autoNorm.applied,
+                      s: autoNorm.scaled,
+                      k: autoNorm.skipped,
+                    })}
+                  </div>
+                )}
+                {(autoNorm.items.length > 0 || existingNormedLines.length > 0) && autoNorm.resolution !== 'discarded' && (
                   <div className="max-h-56 overflow-y-auto rounded-md border border-border-light bg-surface-secondary/50 divide-y divide-border-light text-xs">
                     {(autoNorm.items.length > 0 ? autoNorm.items : existingNormedLines)
                       .slice(0, 150)
@@ -7160,10 +7400,12 @@ export function BOQEditorPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => void runAutoNorm()}
+                    onClick={() => void runAutoNorm(undefined, true)}
                   >
                     <Wand2 size={14} className="mr-1" />
-                    Стартирай отново
+                    {autoNorm.resolution === 'kept' && (autoNorm.remaining ?? 0) > 0
+                      ? `Продължи (${autoNorm.remaining} реда)`
+                      : 'Стартирай отново'}
                   </Button>
                   <Button
                     variant="primary"

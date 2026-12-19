@@ -620,6 +620,7 @@ class BIDashboardsService:
                     code,
                     self.session,
                     project_id=project_id,
+                    allowed_project_ids=allowed_project_ids,
                 )
             except Exception:
                 logger.debug("compute_kpi: benchmark failed", exc_info=True)
