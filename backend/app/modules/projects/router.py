@@ -3040,6 +3040,7 @@ async def post_import_bundle(
             mode=mode,
             target_project_id=target_project_id,
             new_project_name=new_project_name,
+            owner_id=user_id,
         )
     except BundleError as exc:
         raise HTTPException(
@@ -3146,33 +3147,102 @@ async def post_email_link(
             detail="File not found",
         )
 
-    # Project access gate: owner OR any project team member may share a
-    # file. Mirrors the team-readable policy used by the file-manager and
-    # document endpoints (owner / admin / member), instead of owner-only.
-    # Non-members stay denied.
-    from app.modules.teams.access import is_project_member
+    # Project access gate: owner / admin (tenant-scoped via STRICT_TABLES) OR
+    # project team member may share a file. Uniform 404 ("File not found")
+    # eliminates the cross-tenant file_id existence oracle.
+    from app.dependencies import verify_project_access
 
+    try:
+        target_pid_uuid = uuid.UUID(str(target_project_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from exc
     project = (
         await session.execute(
-            select(ProjectModel).where(ProjectModel.id == target_project_id),
+            select(ProjectModel).where(ProjectModel.id == target_pid_uuid),
         )
     ).scalar_one_or_none()
-    is_owner = project is not None and str(project.owner_id) == user_id
-    is_member = False
-    if project is not None and not is_owner:
-        try:
-            is_member = await is_project_member(
-                session,
-                project.id,
-                uuid.UUID(str(user_id)),
-            )
-        except (ValueError, TypeError):
-            is_member = False
-    if project is None or not (is_owner or is_member):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to the project this file belongs to",
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    try:
+        await verify_project_access(project.id, user_id, session)
+    except HTTPException as exc:
+        if exc.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from exc
+        raise
+
+    # Mirror documents/router.py:create_document_share_link: minting a public
+    # unauthenticated download URL for a Document (or its derived Sheet PNGs /
+    # cross-linked ProjectPhoto bytes) must enforce the folder write ACL so
+    # excluded or viewer-only members cannot bypass Item 13.
+    if found_kind in ("document", "sheet", "photo"):
+        from app.modules.documents.folder_permissions_service import (
+            can_write,
+            folder_access_for,
+            kind_and_path_for_document,
         )
+
+        try:
+            caller_uid = uuid.UUID(str(user_id))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="File not found",
+            ) from exc
+
+        def _require_folder_write(role: str | None) -> None:
+            if role is None or (role != "owner" and not can_write(role)):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="File not found",
+                )
+
+        if found_kind == "document":
+            kind, path = kind_and_path_for_document(getattr(found_row, "category", None))
+            _require_folder_write(
+                await folder_access_for(
+                    session, project_id=project.id, user_id=caller_uid, scope_kind=kind, scope_path=path
+                )
+            )
+        elif found_kind == "sheet":
+            _require_folder_write(
+                await folder_access_for(
+                    session, project_id=project.id, user_id=caller_uid, scope_kind="sheet", scope_path=None
+                )
+            )
+            parent_doc_id = getattr(found_row, "document_id", None)
+            if parent_doc_id:
+                try:
+                    parent_uuid = uuid.UUID(str(parent_doc_id))
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from exc
+                from app.modules.documents.models import Document as _DocModel
+
+                parent_doc = await session.get(_DocModel, parent_uuid)
+                if parent_doc is not None:
+                    if str(parent_doc.project_id) != str(project.id):
+                        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+                    p_kind, p_path = kind_and_path_for_document(getattr(parent_doc, "category", None))
+                    _require_folder_write(
+                        await folder_access_for(
+                            session,
+                            project_id=project.id,
+                            user_id=caller_uid,
+                            scope_kind=p_kind,
+                            scope_path=p_path,
+                        )
+                    )
+        elif found_kind == "photo":
+            _require_folder_write(
+                await folder_access_for(
+                    session, project_id=project.id, user_id=caller_uid, scope_kind="photo", scope_path=None
+                )
+            )
+            ph_kind, ph_path = kind_and_path_for_document("photo")
+            _require_folder_write(
+                await folder_access_for(
+                    session, project_id=project.id, user_id=caller_uid, scope_kind=ph_kind, scope_path=ph_path
+                )
+            )
 
     # Build token: base64url(payload).hmac
     expiry = int(time.time()) + ttl_hours * 3600
@@ -3244,34 +3314,42 @@ async def get_share_file(
     if "." not in token:
         raise HTTPException(status_code=400, detail="Malformed share token")
     payload_b64, sig_b64 = token.split(".", 1)
+    try:
+        payload_b64_bytes = payload_b64.encode("ascii")
+        sig_b64_bytes = sig_b64.encode("ascii")
+        provided = base64.urlsafe_b64decode(sig_b64_bytes + b"=" * (-len(sig_b64_bytes) % 4))
+    except (UnicodeEncodeError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed share token") from exc
     expected = hmac.new(
         _share_token_secret(settings).encode("utf-8"),
-        payload_b64.encode("ascii"),
+        payload_b64_bytes,
         hashlib.sha256,
     ).digest()
-    try:
-        provided = base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail="Malformed share token") from exc
     if not hmac.compare_digest(expected, provided):
         raise HTTPException(status_code=401, detail="Invalid share token signature")
 
     try:
         payload_bytes = base64.urlsafe_b64decode(
-            payload_b64 + "=" * (-len(payload_b64) % 4),
+            payload_b64_bytes + b"=" * (-len(payload_b64_bytes) % 4),
         )
         import json as _json
 
         payload_obj = _json.loads(payload_bytes)
-    except (ValueError, TypeError) as exc:
+        if not isinstance(payload_obj, dict):
+            raise ValueError("Share token payload must be a JSON object")
+        raw_exp = payload_obj.get("exp", 0)
+        if isinstance(raw_exp, bool):
+            raise ValueError("Share token exp must be numeric")
+        exp = int(raw_exp)
+    except (ValueError, TypeError, OverflowError) as exc:
         raise HTTPException(status_code=400, detail="Malformed share token") from exc
 
-    if int(payload_obj.get("exp", 0)) < int(time.time()):
+    if exp < int(time.time()):
         raise HTTPException(status_code=410, detail="Share link has expired")
 
     fid = payload_obj.get("fid")
     kind = payload_obj.get("kind")
-    if not fid or not kind:
+    if not fid or not kind or not isinstance(fid, str) or not isinstance(kind, str):
         raise HTTPException(status_code=400, detail="Token is missing fid/kind")
 
     # Resolve the file again - we never trust the token to carry the path.
@@ -3299,31 +3377,155 @@ async def get_share_file(
         raise HTTPException(status_code=404, detail="File no longer exists")
 
     path = getattr(row, path_attr, None)
-    if not path or not os.path.exists(path):
+    if not path or not isinstance(path, str) or "\x00" in path:
         raise HTTPException(status_code=410, detail="File is no longer on disk")
 
-    fname = getattr(row, name_attr, None) or os.path.basename(path)
+    from pathlib import Path as _Path
+
+    from app.core.storage import resolve_data_dir, safe_data_roots
+
+    # Reject UNC / NT-device / mixed-slash / whitespace-prefixed network paths
+    # BEFORE any filesystem call to prevent outbound SMB/NTLMv2 leaks on Windows.
+    norm_prefix = path.lstrip().replace("/", "\\")
+    if norm_prefix.startswith(("\\\\", "\\??\\", "\\.\\")):
+        raise HTTPException(status_code=403, detail="Access denied")
+    try:
+        raw_path = _Path(path)
+        if raw_path.drive.startswith(("\\\\", "//")):
+            raise HTTPException(status_code=403, detail="Access denied")
+        if not raw_path.is_absolute():
+            if raw_path.drive:
+                raise HTTPException(status_code=403, detail="Access denied")
+            raw_path = resolve_data_dir() / raw_path
+        resolved_path = raw_path.resolve()
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+
+    # Restrict share links to blob subdirectories ONLY — never top-level data
+    # roots (which hold .jwt-secret, .demo_credentials.json, pgdata/, backups/).
+    _PROJECT_SCOPED_SUBDIRS = ("uploads", "photos", "sheets", "bim")
+    _FLAT_BLOB_SUBDIRS = ("dwg_uploads", "takeoff_documents", "connectors_watch")
+    _ALLOWED_MODULE_PREFIXES = frozenset({"_shared_blobs", "punchlist", "field_diary", "property_dev"})
+    allowed_blob_roots: list[tuple[_Path, bool]] = []
+    seen_roots: set[_Path] = set()
+    for root in safe_data_roots():
+        for sub in _PROJECT_SCOPED_SUBDIRS:
+            try:
+                rb = (root / sub).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if rb not in seen_roots:
+                seen_roots.add(rb)
+                allowed_blob_roots.append((rb, True))
+        for sub in _FLAT_BLOB_SUBDIRS:
+            try:
+                rb = (root / sub).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if rb not in seen_roots:
+                seen_roots.add(rb)
+                allowed_blob_roots.append((rb, False))
+    try:
+        from app.modules.documents.service import PHOTO_BASE, SHEET_THUMB_BASE, UPLOAD_BASE
+
+        for base in (UPLOAD_BASE, PHOTO_BASE, SHEET_THUMB_BASE):
+            try:
+                resolved_base = _Path(base).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved_base not in seen_roots:
+                seen_roots.add(resolved_base)
+                allowed_blob_roots.append((resolved_base, True))
+    except ImportError:
+        pass
+
+    matched_root: _Path | None = None
+    matched_scoped = True
+    for blob_root, is_scoped in allowed_blob_roots:
+        try:
+            resolved_path.relative_to(blob_root)
+            matched_root = blob_root
+            matched_scoped = is_scoped
+            break
+        except ValueError:
+            continue
+    if matched_root is None:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    # Fail-closed per-project subtree containment for tagged project-scoped roots:
+    # first path component must match row.project_id (or a known non-project
+    # shared/module prefix), blocking cross-tenant reads and nested root escapes.
+    if matched_scoped:
+        rel_parts = resolved_path.relative_to(matched_root).parts
+        row_project_id = getattr(row, "project_id", None)
+        first = rel_parts[0] if rel_parts else ""
+        if first == "demo":
+            # Seeded demo files live strictly at:
+            #   photos/demo/<project_id>/<file>   (len >= 3, rel_parts[1] == row.project_id)
+            #   uploads/demo/<doc_id>.<ext>       (len == 2, stem == row.id)
+            row_id = getattr(row, "id", None)
+            if len(rel_parts) >= 3:
+                if row_project_id is None or rel_parts[1].lower() != str(row_project_id).lower():
+                    raise HTTPException(status_code=403, detail="Access denied")
+            elif len(rel_parts) == 2:
+                if row_id is None or _Path(rel_parts[1]).stem.lower() != str(row_id).lower():
+                    raise HTTPException(status_code=403, detail="Access denied")
+            else:
+                raise HTTPException(status_code=403, detail="Access denied")
+        elif first not in _ALLOWED_MODULE_PREFIXES:
+            if row_project_id is None or first.lower() != str(row_project_id).lower():
+                raise HTTPException(status_code=403, detail="Access denied")
+
+    try:
+        exists_file = resolved_path.exists() and resolved_path.is_file()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    if not exists_file:
+        raise HTTPException(status_code=410, detail="File is no longer on disk")
+
+    fname = getattr(row, name_attr, None) or resolved_path.name
 
     # Serve straight from disk with FileResponse so the browser can stream and
-    # seek via HTTP Range requests (206 Partial Content + Accept-Ranges). The
-    # previous hand-rolled StreamingResponse ignored Range and forced
-    # application/octet-stream, so a shared video sat on the loading spinner and
-    # never played. Media (video/audio/image) is served inline with its real
-    # content type so the native player/viewer can load it; every other kind
-    # keeps downloading as an attachment exactly as before.
+    # seek via HTTP Range requests (206 Partial Content + Accept-Ranges). Safe
+    # media (video/audio/raster image) is served inline; SVG/HTML/XML and every
+    # other kind download as an attachment with CSP: sandbox + nosniff.
     import mimetypes
 
     from fastapi.responses import FileResponse
 
     guessed, _ = mimetypes.guess_type(fname)
-    media_type = guessed or "application/octet-stream"
-    inline = media_type.split("/", 1)[0] in {"video", "audio", "image"}
+    disk_guessed, _ = mimetypes.guess_type(resolved_path.name)
+    media_type = (guessed or "application/octet-stream").lower()
+    disk_type = (disk_guessed or "").lower()
+    _SAFE_INLINE_IMAGES = {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "image/bmp",
+        "image/tiff",
+    }
+    _ACTIVE_TYPES = {"image/svg+xml", "text/html", "application/xhtml+xml", "text/xml", "application/xml"}
+    inline = (
+        (media_type.startswith(("video/", "audio/")) or media_type in _SAFE_INLINE_IMAGES)
+        and disk_type not in _ACTIVE_TYPES
+    )
+    if media_type in _ACTIVE_TYPES:
+        media_type = "application/octet-stream"
     return FileResponse(
-        path,
+        resolved_path,
         media_type=media_type,
         filename=fname,
         content_disposition_type="inline" if inline else "attachment",
-        headers={"X-Bundle-Format": "share-link"},
+        headers={
+            "X-Bundle-Format": "share-link",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 

@@ -52,6 +52,7 @@ from app.core.rate_limiter import approval_limiter
 from app.core.upload_guards import reject_if_xlsx_bomb
 from app.dependencies import (
     CurrentUserId,
+    CurrentUserPayload,
     RequirePermission,
     SessionDep,
     accessible_project_ids,
@@ -742,25 +743,58 @@ async def list_einvoice_profiles(
     }
 
 
+def _caller_scope(payload: dict[str, Any] | None) -> tuple[str | None, bool]:
+    """Return ``(caller_tid, is_platform_admin)`` from hydrated payload or bound RequestScope."""
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
+
+    has_pa = bool(payload and "is_platform_admin" in payload)
+    has_tid = bool(payload and "tenant_id" in payload)
+    is_pa = bool(payload["is_platform_admin"]) if has_pa else is_platform_admin_request()
+    tid = payload["tenant_id"] if has_tid else current_account_id()
+    return (str(tid) if tid is not None else None), is_pa
+
+
+def _require_einvoice_scope(payload: dict[str, Any] | None) -> str | None:
+    """Return the account scope key for e-invoice settings, failing closed for
+    non-platform-admin callers that have no tenant membership."""
+    caller_tid, is_pa = _caller_scope(payload)
+    if caller_tid is not None:
+        try:
+            return str(uuid.UUID(caller_tid))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid tenant scope",
+            ) from exc
+    if is_pa:
+        return None  # platform admin with no account uses DEFAULT_SCOPE
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Account scope required for e-invoice settings",
+    )
+
+
 @router.get(
     "/einvoice-settings",
     response_model=EInvoiceSettingsRead,
     summary="Read the standing e-invoice configuration",
     description=(
         "Seller identity, the tax registration behind it and the account a buyer "
-        "pays into. These are the same on every invoice this instance issues, so "
-        "they are held once here and merged beneath whatever an individual "
-        "invoice says for itself."
+        "pays into. Scoped per account so tenants never share or overwrite each "
+        "other's standing seller identity."
     ),
 )
 async def read_einvoice_settings(
     session: SessionDep,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("finance.read")),
 ) -> EInvoiceSettingsRead:
     """Return the configuration, and which of its required fields are still blank."""
     from app.modules.finance.einvoice_settings_service import get_settings
 
-    return EInvoiceSettingsRead.from_row(await get_settings(session))
+    scope = _require_einvoice_scope(payload)
+    row = await get_settings(session, scope=scope)
+    return EInvoiceSettingsRead.from_row(row)
 
 
 @router.put(
@@ -776,15 +810,17 @@ async def read_einvoice_settings(
     ),
 )
 async def write_einvoice_settings(
-    payload: EInvoiceSettingsUpdate,
+    data: EInvoiceSettingsUpdate,
     session: SessionDep,
     user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("finance.einvoice_settings")),
 ) -> EInvoiceSettingsRead:
     """Store the seller identity and payment details for every future e-invoice."""
     from app.modules.finance.einvoice_settings_service import update_settings
 
-    row = await update_settings(session, payload, user_id=user_id)
+    scope = _require_einvoice_scope(payload)
+    row = await update_settings(session, data, user_id=user_id, scope=scope)
     await session.commit()
     return EInvoiceSettingsRead.from_row(row)
 
@@ -1849,15 +1885,33 @@ async def list_connector_types(
     return [ConnectorTypeInfo(**entry) for entry in connector_registry.list_types()]
 
 
+async def _require_connector_access(
+    session: AsyncSession,
+    project_id: uuid.UUID | None,
+    user_id: str | None,
+    payload: dict[str, Any] | None,
+    *,
+    not_found_detail: str = "Connector not found",
+) -> None:
+    """Guard connector/log rows whose ``project_id`` may be NULL (global)."""
+    if project_id is None:
+        _, is_pa = _caller_scope(payload)
+        if not is_pa:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=not_found_detail)
+        return
+    await _require_project_access(session, project_id, user_id)
+
+
 @router.get(
     "/connectors/",
     response_model=ConnectorConfigListResponse,
     summary="List connectors",
-    description="List configured connectors, optionally scoped to a project (also includes global connectors).",
+    description="List configured connectors, optionally scoped to a project (also includes global connectors for platform admins).",
 )
 async def list_connectors(
     session: SessionDep,
     user_id: CurrentUserId = None,  # type: ignore[assignment]
+    payload: CurrentUserPayload = None,  # type: ignore[assignment]
     project_id: uuid.UUID | None = Query(default=None),
     _perm: None = Depends(RequirePermission("finance.connector.read")),
     service: ConnectorService = Depends(_get_connector_service),
@@ -1865,6 +1919,29 @@ async def list_connectors(
     """List connector configs for a project."""
     await _require_project_access(session, project_id, user_id)
     items = await service.list_configs(project_id=project_id)
+    caller_tid, is_pa = _caller_scope(payload)
+    if not is_pa:
+        allowed_pids = await accessible_project_ids(session, user_id)
+        if allowed_pids is None:
+            # Account admin: accessible_project_ids returns None without querying
+            # Project, so explicitly scope to the caller's tenant's projects.
+            if caller_tid is None:
+                items = []
+            else:
+                try:
+                    tid_uuid = uuid.UUID(caller_tid)
+                except (ValueError, TypeError):
+                    items = []
+                else:
+                    from app.modules.projects.models import Project
+
+                    proj_tenant_col = Project.tenant_id
+                    res = await session.execute(select(Project.id).where(proj_tenant_col == tid_uuid))
+                    tenant_set = {str(r[0]).lower() for r in res.all()}
+                    items = [c for c in items if c.project_id is not None and str(c.project_id).lower() in tenant_set]
+        else:
+            allowed_set = {str(p).lower() for p in allowed_pids}
+            items = [c for c in items if c.project_id is not None and str(c.project_id).lower() in allowed_set]
     return ConnectorConfigListResponse(
         items=[ConnectorConfigResponse.from_model(c) for c in items],
         total=len(items),
@@ -1881,12 +1958,21 @@ async def list_connectors(
 async def create_connector(
     data: ConnectorConfigCreate,
     user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     session: SessionDep,
     _perm: None = Depends(RequirePermission("finance.connector.manage")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> ConnectorConfigResponse:
     """Create a connector configuration."""
-    await _require_project_access(session, data.project_id, user_id)
+    if data.project_id is None:
+        _, is_pa = _caller_scope(payload)
+        if not is_pa:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform admin required to create global connectors",
+            )
+    else:
+        await _require_project_access(session, data.project_id, user_id)
     config = await service.create_config(data, actor_id=str(user_id) if user_id else None)
     return ConnectorConfigResponse.from_model(config)
 
@@ -1901,6 +1987,7 @@ async def get_connector_log(
     log_id: uuid.UUID,
     session: SessionDep,
     user_id: CurrentUserId = None,  # type: ignore[assignment]
+    payload: CurrentUserPayload = None,  # type: ignore[assignment]
     _perm: None = Depends(RequirePermission("finance.connector.read")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> SyncLogResponse:
@@ -1908,7 +1995,7 @@ async def get_connector_log(
     log = await service.get_log(log_id)
     if log is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sync log not found")
-    await _require_project_access(session, log.project_id, user_id)
+    await _require_connector_access(session, log.project_id, user_id, payload, not_found_detail="Sync log not found")
     return SyncLogResponse.from_model(log)
 
 
@@ -1922,12 +2009,13 @@ async def get_connector(
     config_id: uuid.UUID,
     session: SessionDep,
     user_id: CurrentUserId = None,  # type: ignore[assignment]
+    payload: CurrentUserPayload = None,  # type: ignore[assignment]
     _perm: None = Depends(RequirePermission("finance.connector.read")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> ConnectorConfigResponse:
     """Get a single connector config."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     return ConnectorConfigResponse.from_model(config)
 
 
@@ -1941,13 +2029,14 @@ async def update_connector(
     config_id: uuid.UUID,
     data: ConnectorConfigUpdate,
     user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     session: SessionDep,
     _perm: None = Depends(RequirePermission("finance.connector.manage")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> ConnectorConfigResponse:
     """Update a connector configuration."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     config = await service.update_config(config_id, data)
     return ConnectorConfigResponse.from_model(config)
 
@@ -1961,13 +2050,14 @@ async def update_connector(
 async def delete_connector(
     config_id: uuid.UUID,
     user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     session: SessionDep,
     _perm: None = Depends(RequirePermission("finance.connector.manage")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> None:
     """Delete a connector configuration."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     await service.delete_config(config_id)
 
 
@@ -1981,12 +2071,13 @@ async def validate_connector(
     config_id: uuid.UUID,
     session: SessionDep,
     user_id: CurrentUserId = None,  # type: ignore[assignment]
+    payload: CurrentUserPayload = None,  # type: ignore[assignment]
     _perm: None = Depends(RequirePermission("finance.connector.read")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> ValidateResponse:
     """Validate a connector config without running a sync."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     problems = await service.validate_config(config_id)
     return ValidateResponse(ok=not problems, problems=problems)
 
@@ -2002,13 +2093,14 @@ async def sync_connector(
     config_id: uuid.UUID,
     body: SyncTriggerRequest,
     user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     session: SessionDep,
     _perm: None = Depends(RequirePermission("finance.connector.sync")),
     service: ConnectorService = Depends(_get_connector_service),
 ) -> SyncLogResponse:
     """Trigger a connector sync (manual)."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     # Rate-limit live syncs the same way as approve/pay; dry runs are cheap.
     if not body.dry_run:
         allowed, _ = approval_limiter.is_allowed(str(user_id))
@@ -2037,6 +2129,7 @@ async def list_connector_logs(
     config_id: uuid.UUID,
     session: SessionDep,
     user_id: CurrentUserId = None,  # type: ignore[assignment]
+    payload: CurrentUserPayload = None,  # type: ignore[assignment]
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     _perm: None = Depends(RequirePermission("finance.connector.read")),
@@ -2044,7 +2137,7 @@ async def list_connector_logs(
 ) -> SyncLogListResponse:
     """List a connector's sync history."""
     config = await service.get_config_or_404(config_id)
-    await _require_project_access(session, config.project_id, user_id)
+    await _require_connector_access(session, config.project_id, user_id, payload)
     items, total = await service.list_logs(config_id=config_id, limit=limit, offset=offset)
     return SyncLogListResponse(items=[SyncLogResponse.from_model(x) for x in items], total=total)
 

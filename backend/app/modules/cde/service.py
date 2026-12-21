@@ -498,6 +498,20 @@ class CDEService:
         # source's path/size/mime here and feed them into the revision below.
         linked_doc_id: str | None = None
         storage_key = data.storage_key
+        if storage_key is not None:
+            from app.core.storage import is_safe_storage_key
+
+            if not is_safe_storage_key(storage_key):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="storage_key must be a safe relative storage key",
+                )
+            pid = str(container.project_id)
+            if not storage_key.startswith((f"{pid}/", f"uploads/{pid}/", f"cde/{pid}/")):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="storage_key must be scoped to the container project",
+                )
         file_name = data.file_name
         file_size = data.file_size
         mime_type = data.mime_type

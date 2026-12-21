@@ -254,7 +254,7 @@ class TestRevisionDocumentCrossLink:
             container.id,
             RevisionCreate(
                 file_name="drawing.pdf",
-                storage_key="uploads/drawing.pdf",
+                storage_key=f"uploads/{container.project_id}/drawing.pdf",
                 file_size="1024",
                 mime_type="application/pdf",
             ),
@@ -265,7 +265,7 @@ class TestRevisionDocumentCrossLink:
         assert len(doc_added) == 1
         doc = doc_added[0]
         assert doc.category == "cde"
-        assert doc.file_path == "uploads/drawing.pdf"
+        assert doc.file_path == f"uploads/{container.project_id}/drawing.pdf"
         assert "cde" in (doc.tags or [])
         assert container.container_code in (doc.tags or [])
         # The revision's document_id was wired up via update_fields.

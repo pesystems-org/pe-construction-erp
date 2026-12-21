@@ -149,14 +149,21 @@ def validate_bundle(raw: bytes) -> ImportPreview:
 # ── UUID remapping ────────────────────────────────────────────────────────
 
 
-def _is_uuidlike(val: Any) -> bool:
-    if not isinstance(val, str) or len(val) != 36:
-        return False
+def _normalize_uuid(val: Any) -> str | None:
+    """Return canonical lowercase 36-char UUID string, or None if invalid."""
+    if not isinstance(val, (str, uuid.UUID)):
+        return None
+    raw = str(val).strip()
+    if not raw:
+        return None
     try:
-        uuid.UUID(val)
-    except (ValueError, AttributeError):
-        return False
-    return True
+        return str(uuid.UUID(raw)).lower()
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _is_uuidlike(val: Any) -> bool:
+    return _normalize_uuid(val) is not None
 
 
 def _build_uuid_map(
@@ -170,26 +177,35 @@ def _build_uuid_map(
     Project id is special-cased: the caller chooses the new id (so the
     UI can show it immediately) and we mirror that into the map.
     """
-    mapping: dict[str, str] = {old_project_id: new_project_id}
-    for key, rows in table_data.items():
+    src_norm = _normalize_uuid(old_project_id) or old_project_id
+    mapping: dict[str, str] = {src_norm: new_project_id}
+    for _key, rows in table_data.items():
         for r in rows:
-            old = r.get("id")
-            if isinstance(old, str) and old not in mapping:
-                if _is_uuidlike(old):
-                    mapping[old] = str(uuid.uuid4())
+            old = _normalize_uuid(r.get("id"))
+            if old is not None and old not in mapping:
+                mapping[old] = str(uuid.uuid4())
     return mapping
 
 
 def _remap_row(row: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
     """Walk every value once; remap any string that looks like a UUID we know."""
+    def _map_val(val: Any) -> Any:
+        if isinstance(val, str):
+            norm = _normalize_uuid(val)
+            if norm is not None and norm in mapping:
+                return mapping[norm]
+            if val in mapping:
+                return mapping[val]
+        return val
+
     out: dict[str, Any] = {}
     for k, v in row.items():
-        if isinstance(v, str) and v in mapping:
-            out[k] = mapping[v]
+        if isinstance(v, str):
+            out[k] = _map_val(v)
         elif isinstance(v, list):
-            out[k] = [mapping[item] if isinstance(item, str) and item in mapping else item for item in v]
+            out[k] = [_map_val(item) for item in v]
         elif isinstance(v, dict):
-            out[k] = {kk: (mapping[vv] if isinstance(vv, str) and vv in mapping else vv) for kk, vv in v.items()}
+            out[k] = {kk: _map_val(vv) for kk, vv in v.items()}
         else:
             out[k] = v
     return out
@@ -345,7 +361,7 @@ def _rewrite_paths_for_target(
             return rows
         for r in rows:
             doc_id = id_remap.get(str(r.get("id")), str(r.get("id")))
-            name = r.get("name") or "file"
+            name = Path(str(r.get("name") or "file")).name or "file"
             r["file_path"] = str(UPLOAD_BASE / project_id / f"{doc_id}_{name}")
         return rows
 
@@ -356,7 +372,7 @@ def _rewrite_paths_for_target(
             return rows
         for r in rows:
             pid = id_remap.get(str(r.get("id")), str(r.get("id")))
-            fname = r.get("filename") or "photo.jpg"
+            fname = Path(str(r.get("filename") or "photo.jpg")).name or "photo.jpg"
             r["file_path"] = str(PHOTO_BASE / project_id / f"{pid}_{fname}")
             if r.get("thumbnail_path"):
                 ext = Path(r["thumbnail_path"]).suffix or ".jpg"
@@ -431,15 +447,60 @@ def _all_table_defs() -> list[tuple[str, str, str, bool]]:
     return out
 
 
+_MERGE_CHILD_PARENT: dict[str, tuple[str, str]] = {
+    "positions": ("boq_id", "boqs"),
+    "markups": ("boq_id", "boqs"),
+    "assembly_components": ("assembly_id", "assemblies"),
+    "activities": ("schedule_id", "schedules"),
+    "change_order_items": ("change_order_id", "change_orders"),
+    "tender_bids": ("package_id", "tender_packages"),
+    "document_bim_links": ("document_id", "documents"),
+    "bim_elements": ("model_id", "bim_models"),
+    "dwg_drawing_versions": ("drawing_id", "dwg_drawings"),
+}
+
+
 async def _existing_ids(
     session: AsyncSession,
     cls: type,
     ids: list[Any],
-) -> set[Any]:
-    if not ids:
+) -> set[str]:
+    uuids: list[uuid.UUID] = []
+    for raw_id in ids:
+        norm = _normalize_uuid(raw_id)
+        if norm is not None:
+            uuids.append(uuid.UUID(norm))
+    if not uuids:
         return set()
-    res = await session.execute(select(cls.id).where(cls.id.in_(ids)))
-    return {row[0] for row in res.all()}
+    res = await session.execute(select(cls.id).where(cls.id.in_(uuids)))
+    return {str(row[0]).lower() for row in res.all()}
+
+
+async def _target_project_table_ids(
+    session: AsyncSession,
+    target_key: str,
+    target_cls: type,
+    all_classes: dict[str, type],
+    project_uuid: uuid.UUID,
+) -> set[str]:
+    """Return canonical lowercase IDs belonging to ``project_uuid`` for ``target_key``."""
+    pid_col = getattr(target_cls, "project_id", None)
+    if pid_col is not None:
+        stmt = select(target_cls.id).where(pid_col == project_uuid)
+    elif target_key in _MERGE_CHILD_PARENT:
+        fk_col, parent_key = _MERGE_CHILD_PARENT[target_key]
+        parent_cls = all_classes.get(parent_key)
+        if parent_cls is None or getattr(parent_cls, "project_id", None) is None:
+            return set()
+        stmt = (
+            select(target_cls.id)
+            .join(parent_cls, getattr(target_cls, fk_col) == parent_cls.id)
+            .where(parent_cls.project_id == project_uuid)
+        )
+    else:
+        return set()
+    res = await session.execute(stmt)
+    return {str(row[0]).lower() for row in res.all()}
 
 
 async def _delete_project_rows(
@@ -447,6 +508,7 @@ async def _delete_project_rows(
     project_id: str,
 ) -> None:
     """Wipe every bundle-managed row for ``project_id`` (replace mode)."""
+    project_uuid = uuid.UUID(str(project_id))
     # Reverse FK-order to delete children first.
     for key, mod, cls_name, _opt in reversed(_all_table_defs()):
         cls = _import_class(mod, cls_name)
@@ -457,10 +519,14 @@ async def _delete_project_rows(
         pid_col = getattr(cls, "project_id", None)
         if pid_col is None:
             continue
-        try:
-            await session.execute(sa_delete(cls).where(pid_col == project_id))
-        except Exception:  # noqa: BLE001
-            logger.exception("replace mode: failed to wipe %s", key)
+        await session.execute(
+            sa_delete(cls).where(pid_col == project_uuid).execution_options(synchronize_session=False)
+        )
+        # Drop stale instances of this class for project_uuid from identity_map
+        # so re-inserting identical PKs in replace_existing cannot hit InvalidRequestError.
+        for obj in list(getattr(session, "identity_map", {}).values()):
+            if isinstance(obj, cls) and _normalize_uuid(getattr(obj, "project_id", None)) == str(project_uuid).lower():
+                session.expunge(obj)
 
 
 # ── Public entry point ─────────────────────────────────────────────────────
@@ -473,6 +539,7 @@ async def import_bundle(
     mode: ImportMode = "new_project",
     target_project_id: str | None = None,
     new_project_name: str | None = None,
+    owner_id: str | None = None,
 ) -> ImportResult:
     """Read the bundle and write rows + attachments according to ``mode``.
 
@@ -491,6 +558,10 @@ async def import_bundle(
     new_project_name : str | None
         Override for the project's name in ``new_project`` mode (used when
         the user wants a different label than the source).
+    owner_id : str | None
+        Importing user ID. Stamped onto ``projects`` (in ``new_project`` mode)
+        and ``assemblies`` inside the same transaction so ownership never
+        depends on a post-commit patch or trusts bundle-supplied user IDs.
     """
     preview = validate_bundle(raw)
     manifest = preview.manifest
@@ -502,19 +573,34 @@ async def import_bundle(
 
     zf = _read_zip(raw)
 
-    # 1. Read every table from the zip into memory.
+    # 1. Read every table from the zip into memory and validate shape + PK UUIDs
+    # before any UUID remap, FK closure check, or destructive replace wipe.
     table_data: dict[str, list[dict[str, Any]]] = {}
     for entry in zf.namelist():
         if not entry.startswith("tables/") or not entry.endswith(".json"):
             continue
         key = entry[len("tables/") : -len(".json")]
         try:
-            table_data[key] = json.loads(zf.read(entry))
-        except json.JSONDecodeError:
-            logger.warning("Bundle has malformed tables/%s.json - skipping", key)
+            parsed = json.loads(zf.read(entry))
+        except json.JSONDecodeError as exc:
+            raise BundleError(f"Bundle has malformed tables/{key}.json: {exc}") from exc
+        if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
+            raise BundleError(f"tables/{key}.json must be a JSON array of objects")
+        if key == "projects" and len(parsed) > 1:
+            raise BundleError("Bundle projects table must contain at most one row")
+        for r in parsed:
+            if r.get("id") is not None:
+                norm_id = _normalize_uuid(r["id"])
+                if norm_id is None:
+                    raise BundleError(f"Invalid UUID id in tables/{key}.json")
+                r["id"] = norm_id
+        table_data[key] = parsed
+
+    if mode == "new_project" and len(table_data.get("projects", [])) != 1:
+        raise BundleError("new_project import requires exactly one projects row")
 
     # 2. Decide effective project_id + UUID remap.
-    source_project_id = str(manifest.project_id)
+    source_project_id = _normalize_uuid(str(manifest.project_id)) or str(manifest.project_id)
     if mode == "new_project":
         effective_project_id = str(uuid.uuid4())
         id_remap = _build_uuid_map(
@@ -523,61 +609,149 @@ async def import_bundle(
             source_project_id,
         )
     else:
-        effective_project_id = str(target_project_id)
-        # No PK remap; we keep source ids so re-imports are idempotent.
-        # For the in-memory id_remap (used by attachment path rewriting) we
-        # still want ``source_project_id -> effective_project_id`` mapped so
-        # paths land in the right per-project folder.
+        norm_target = _normalize_uuid(str(target_project_id))
+        if norm_target is None:
+            raise BundleError("target_project_id must be a valid UUID")
+        effective_project_id = norm_target
         id_remap = {source_project_id: effective_project_id}
 
-    # 3. In replace mode, wipe the target's existing rows first.
-    if mode == "replace_existing":
-        await _delete_project_rows(session, effective_project_id)
+    # 3. Prepare, normalize, and scope ALL tables in memory BEFORE any DB wipe.
+    all_defs = _all_table_defs()
+    all_classes: dict[str, type] = {}
+    table_meta_by_name: dict[str, tuple[str, type]] = {}
+    for key, mod, cls_name, _opt in all_defs:
+        cls = _import_class(mod, cls_name)
+        if cls is not None:
+            all_classes[key] = cls
+            table_meta_by_name[cls.__table__.fullname] = (key, cls)
 
-    # 4. Insert rows in FK order.
     imported_counts: dict[str, int] = {}
     skipped_counts: dict[str, int] = {}
     warnings: list[str] = list(preview.warnings)
+    prepared: dict[str, tuple[type, list[dict[str, Any]]]] = {}
+    bundle_ids_by_table: dict[str, set[str]] = {}
 
-    for key, mod, cls_name, _opt in _all_table_defs():
+    for key, _mod, _cls_name, _opt in all_defs:
         if key not in table_data:
             continue
-        cls = _import_class(mod, cls_name)
+        raw_rows = table_data[key]
+        cls = all_classes.get(key)
         if cls is None:
             warnings.append(f"Module for table '{key}' is not loaded - skipped")
-            skipped_counts[key] = len(table_data[key])
+            skipped_counts[key] = len(raw_rows)
             continue
-        rows = [_remap_row(r, id_remap) for r in table_data[key]]
+        rows = [_remap_row(r, id_remap) for r in raw_rows]
         rows = _rewrite_paths_for_target(key, rows, effective_project_id, id_remap)
 
-        # Special-case the projects row: rename if requested + override
-        # storage flags so the new project has its own settings.
-        if key == "projects":
-            for r in rows:
-                if mode == "new_project" and new_project_name:
-                    r["name"] = new_project_name
-                # The project row's id is already remapped; just make sure
-                # we don't overwrite the merge-into target.
-                if mode == "merge_into_existing":
-                    # We do not insert a new project row when merging - the
-                    # caller already chose the destination.
-                    pass
+        # Strip any bundle-supplied tenant_id so the session scope listener
+        # stamps the importing account's tenant_id.
+        for r in rows:
+            r.pop("tenant_id", None)
 
-            if mode == "merge_into_existing":
+        if key == "projects":
+            if mode in ("merge_into_existing", "replace_existing"):
                 imported_counts[key] = 0
                 skipped_counts[key] = len(rows)
+                bundle_ids_by_table[cls.__table__.fullname] = {effective_project_id}
                 continue
+            for r in rows:
+                r["id"] = effective_project_id
+                r.pop("parent_project_id", None)
+                if owner_id is not None:
+                    r["owner_id"] = str(owner_id)
+                if new_project_name:
+                    r["name"] = new_project_name
+        else:
+            if getattr(cls, "project_id", None) is not None:
+                for r in rows:
+                    r["project_id"] = effective_project_id
+            # Prevent cross-tenant/cross-instance owner_id and unbundled FK hijacks
+            # across all import modes.
+            if key == "assemblies" and owner_id is not None:
+                for r in rows:
+                    r["owner_id"] = str(owner_id)
+            elif key == "risks":
+                for r in rows:
+                    r["owner_user_id"] = None
+            elif key == "boqs":
+                for r in rows:
+                    r.pop("variation_request_id", None)
+            elif key == "assembly_components":
+                for r in rows:
+                    r.pop("cost_item_id", None)
+                    r.pop("catalog_resource_id", None)
 
-        # Filter out rows whose PK already exists (merge mode is idempotent).
+        # In merge mode, filter out rows whose PK already exists BEFORE recording
+        # bundle_ids_by_table so a smuggled victim parent stub (skipped as existing)
+        # cannot whitelist foreign child FKs in step 4.
         if mode == "merge_into_existing":
             ids = [r.get("id") for r in rows if r.get("id") is not None]
             existing = await _existing_ids(session, cls, ids)
-            keep_rows = [r for r in rows if r.get("id") not in existing]
+            keep_rows = [r for r in rows if (_normalize_uuid(r.get("id")) or "") not in existing]
             skipped_counts[key] = len(rows) - len(keep_rows)
             rows = keep_rows
         else:
             skipped_counts.setdefault(key, 0)
 
+        prepared[key] = (cls, rows)
+        bundle_ids_by_table[cls.__table__.fullname] = {
+            norm for r in rows if (norm := _normalize_uuid(r.get("id"))) is not None
+        }
+
+    # 4. General FK closure check BEFORE any destructive replace_existing wipe.
+    # Walks cls.__table__.foreign_keys using target_fullname (no metadata resolution
+    # needed) so every non-null FK targeting a bundled table must resolve inside
+    # the bundle (or, in merge mode, inside target_project_id in the DB).
+    db_target_ids_cache: dict[str, set[str]] = {}
+    project_uuid = uuid.UUID(effective_project_id)
+    for key, (cls, rows) in prepared.items():
+        if key == "projects":
+            continue
+        for fk in cls.__table__.foreign_keys:
+            target_tbl = fk.target_fullname.rsplit(".", 1)[0]
+            target_meta = table_meta_by_name.get(target_tbl)
+            if target_meta is None:
+                continue
+            col = fk.parent.name
+            if col == "project_id":
+                continue
+            allowed = bundle_ids_by_table.get(target_tbl, set())
+            target_key, target_cls = target_meta
+            for r in rows:
+                raw_fk = r.get(col)
+                if raw_fk is None:
+                    continue
+                fk_val = _normalize_uuid(raw_fk)
+                if fk_val is None:
+                    raise BundleError(f"Invalid UUID in {key}.{col}")
+                r[col] = fk_val
+                if fk_val in allowed:
+                    continue
+                if mode == "merge_into_existing":
+                    if target_tbl not in db_target_ids_cache:
+                        db_target_ids_cache[target_tbl] = await _target_project_table_ids(
+                            session, target_key, target_cls, all_classes, project_uuid
+                        )
+                    if fk_val in db_target_ids_cache[target_tbl]:
+                        continue
+                raise BundleError(f"Bundle table '{key}' references foreign or missing '{col}'")
+
+    # 5. In replace mode, reject any incoming PK that already belongs to another
+    # project BEFORE wiping target_project_id's existing rows.
+    if mode == "replace_existing":
+        for key, (cls, rows) in prepared.items():
+            if key == "projects" or not rows:
+                continue
+            ids = [r.get("id") for r in rows if r.get("id") is not None]
+            existing = await _existing_ids(session, cls, ids)
+            if existing:
+                target_ids = await _target_project_table_ids(session, key, cls, all_classes, project_uuid)
+                if existing - target_ids:
+                    raise BundleError(f"Bundle table '{key}' contains IDs belonging to another project")
+        await _delete_project_rows(session, effective_project_id)
+
+    # 6. Insert rows in FK order.
+    for key, (cls, rows) in prepared.items():
         inserted = 0
         for data in rows:
             try:
@@ -585,6 +759,9 @@ async def import_bundle(
                 session.add(obj)
                 inserted += 1
             except Exception as exc:  # noqa: BLE001
+                if mode == "replace_existing":
+                    await session.rollback()
+                    raise BundleError(f"Failed to import row in {key}: {exc}") from exc
                 warnings.append(f"Failed to import row in {key}: {exc}")
 
         imported_counts[key] = inserted

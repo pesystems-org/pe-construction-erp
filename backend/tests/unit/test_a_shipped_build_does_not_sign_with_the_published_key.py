@@ -46,7 +46,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> pytest.MonkeyPatch:
     ``OE_DATA_DIR`` is honoured by ``_jwt_secret_persist_dir``, so the secret
     lands under tmp_path rather than in the developer's own ~/.openestimate.
     """
-    for name in ("APP_ENV", "OE_APP_ENV", "JWT_SECRET", "OE_JWT_SECRET", "OE_DESKTOP", "DATA_DIR", "OE_CLI_DATA_DIR"):
+    for name in ("APP_ENV", "OE_APP_ENV", "JWT_SECRET_FILE", "OE_JWT_SECRET_FILE", "JWT_SECRET", "OE_JWT_SECRET", "OE_DESKTOP", "DATA_DIR", "OE_CLI_DATA_DIR"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OE_DATA_DIR", str(tmp_path))
     monkeypatch.delattr(sys, "frozen", raising=False)

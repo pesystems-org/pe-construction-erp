@@ -168,6 +168,48 @@ def test_a_registered_row_keeps_the_cache_schema():
         v2_adapter.reset()
 
 
+def test_load_pickle_blocks_rce_and_bad_shapes(tmp_path):
+    import os
+    from app.modules.cost_match.index import CorpusRow
+
+    class _Evil:
+        def __reduce__(self):
+            return (os.system, ("echo PWNED",))
+
+    evil = tmp_path / "evil.pkl"
+    evil.write_bytes(pickle.dumps([_Evil()]))
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+        v2_adapter._load_pickle(evil)
+
+    bad_root = tmp_path / "dict.pkl"
+    bad_root.write_bytes(pickle.dumps({"not": "a-list"}))
+    with pytest.raises(pickle.UnpicklingError, match="list"):
+        v2_adapter._load_pickle(bad_root)
+
+    bad_row = tmp_path / "ints.pkl"
+    bad_row.write_bytes(pickle.dumps([1, 2, 3]))
+    with pytest.raises(pickle.UnpicklingError, match="type validation"):
+        v2_adapter._load_pickle(bad_row)
+
+    # Class-level BUILD gadget must actually execute to STOP and still leave
+    # CorpusRow dict attrs and type-slot attrs (__qualname__) unchanged.
+    orig_init = CorpusRow.__init__
+    orig_qualname = CorpusRow.__qualname__
+    build_payload = (
+        b"\x80\x04"
+        b"\x8c\x1capp.modules.cost_match.index"
+        b"\x8c\x09CorpusRow\x93"
+        b"N}\x8c\x08__init__Ns\x8c\x08injectedKcs\x8c\x0c__qualname__\x8c\x06HACKEDs\x86b."
+    )
+    build_p = tmp_path / "build.pkl"
+    build_p.write_bytes(build_payload)
+    with pytest.raises(pickle.UnpicklingError, match="Index cache root must be a list"):
+        v2_adapter._load_pickle(build_p)
+    assert CorpusRow.__init__ is orig_init
+    assert CorpusRow.__qualname__ == orig_qualname
+    assert not hasattr(CorpusRow, "injected")
+
+
 # ── the pin ────────────────────────────────────────────────────────────
 
 

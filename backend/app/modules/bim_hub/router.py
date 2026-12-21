@@ -80,7 +80,14 @@ from app.core.storage import resolve_data_dir as _resolve_data_dir
 from app.core.upload_guards import reject_if_xlsx_bomb
 from app.core.upload_streaming import StreamedUpload, stream_upload_to_temp
 from app.core.validation.messages import translate
-from app.dependencies import CurrentUserId, RequirePermission, RequirePlatformAdmin, SessionDep, accessible_project_ids
+from app.dependencies import (
+    CurrentUserId,
+    CurrentUserPayload,
+    RequirePermission,
+    RequirePlatformAdmin,
+    SessionDep,
+    accessible_project_ids,
+)
 from app.modules.bim_hub import file_storage as bim_file_storage
 from app.modules.bim_hub.mesh_formats import is_mesh_geometry_ext, mesh_upload_hint
 from app.modules.bim_hub.schemas import (
@@ -2632,11 +2639,45 @@ async def create_model_from_document(
             ),
         )
 
-    # Read the stored document. The Documents hub writes uploads to a local
-    # path and already buffers the whole file on upload, so reading it back
-    # here is consistent with that module's own memory model.
+    # Read the stored document. Enforce safe-root containment, keep relative
+    # paths inside UPLOAD_BASE, block cross-project UUID directories, and
+    # reject symlinks so a poisoned ``Document.file_path`` cannot read
+    # arbitrary or cross-project files.
+    from app.core.storage import is_cross_project_upload_path, is_within_safe_root
+    from app.modules.documents.service import UPLOAD_BASE
+
     try:
-        content = _Path(doc.file_path).read_bytes()
+        upload_base = _Path(UPLOAD_BASE).resolve()
+        if not doc.file_path:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="The stored document file is no longer available.",
+            )
+        raw = _Path(doc.file_path)
+        is_abs = bool(raw.is_absolute() or raw.root)
+        candidate = raw if is_abs else (upload_base / raw)
+        if candidate.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="The stored document file is no longer available.",
+            )
+        file_path = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="The stored document file is no longer available.",
+        ) from exc
+    if (
+        (not is_abs and not file_path.is_relative_to(upload_base))
+        or not is_within_safe_root(file_path, extra_roots=[upload_base])
+        or is_cross_project_upload_path(file_path, upload_base, doc.project_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="The stored document file is no longer available.",
+        )
+    try:
+        content = file_path.read_bytes()
     except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
@@ -3834,6 +3875,11 @@ async def create_model(
     service: BIMHubService = Depends(_get_service),
 ) -> BIMModelResponse:
     """Create a new BIM model record."""
+    if "canonical_file_path" in data.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="canonical_file_path is server-managed and cannot be set via this endpoint",
+        )
     await _verify_project_access(service.session, data.project_id, user_id)
     model = await service.create_model(data, user_id=user_id)
     return BIMModelResponse.model_validate(model)
@@ -4502,6 +4548,11 @@ async def update_model(
     service: BIMHubService = Depends(_get_service),
 ) -> BIMModelResponse:
     """Update a BIM model."""
+    if "canonical_file_path" in data.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="canonical_file_path is server-managed and cannot be set via this endpoint",
+        )
     await _verify_model_access(service, model_id, user_id)
     model = await service.update_model(model_id, data)
     return BIMModelResponse.model_validate(model)
@@ -5280,6 +5331,7 @@ async def bim_vector_status(
 async def bim_vector_reindex(
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     project_id: uuid.UUID | None = Query(default=None),
     model_id: uuid.UUID | None = Query(default=None),
     purge_first: bool = Query(default=False),
@@ -5306,27 +5358,50 @@ async def bim_vector_reindex(
         wipe their vector index, denying them search until they manually
         re-reindex.
     Now both filter parameters are validated through the project-
-    access helpers before any DB / Qdrant work happens. Tenant-wide
-    reindex (both parameters omitted) is left to admins - the
-    permission grant + the ``RequirePermission`` dependency already
-    gate that.
+    access helpers (with explicit ``Project.tenant_id`` defense-in-depth)
+    before any DB / Qdrant work happens. Unfiltered cross-tenant reindex
+    (both parameters omitted) requires a platform administrator.
     """
     from sqlalchemy.orm import selectinload
 
-    from app.core.vector_routes import reindex_statement_in_pages
+    from app.core.vector_routes import (
+        reindex_statement_in_pages,
+        require_platform_admin_for_vector_reindex,
+        verify_project_access_for_vector_reindex,
+    )
     from app.modules.bim_hub.models import BIMElement, BIMModel
     from app.modules.bim_hub.vector_adapter import bim_element_vector_adapter
 
-    # Audit B2 - gate scoped reindex requests on project ownership.
+    # Audit B2 + Batch 5 Item 21 - gate scoped reindex on project/tenant
+    # ownership and gate unfiltered reindex to platform admins. Normalize
+    # all 404 details per branch to avoid cross-tenant model_id enumeration.
     if model_id is not None:
-        # Resolve model → project_id then verify ownership.
-        await _verify_model_access(
-            service=BIMHubService(session),
-            model_id=model_id,
-            user_id=_user_id,
-        )
+        try:
+            model_obj = await _verify_model_access(
+                service=BIMHubService(session),
+                model_id=model_id,
+                user_id=_user_id,
+            )
+            if project_id is not None and model_obj.project_id != project_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BIM model not found")
+            await verify_project_access_for_vector_reindex(session, model_obj.project_id, _user_id, payload)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BIM model not found") from None
+            raise
     elif project_id is not None:
-        await _verify_project_access(session, project_id, _user_id)
+        try:
+            await _verify_project_access(session, project_id, _user_id)
+            await verify_project_access_for_vector_reindex(session, project_id, _user_id, payload)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=translate("errors.project_not_found", locale=get_locale()),
+                ) from None
+            raise
+    else:
+        require_platform_admin_for_vector_reindex(payload)
 
     stmt = select(BIMElement).options(selectinload(BIMElement.model))
     if model_id is not None:

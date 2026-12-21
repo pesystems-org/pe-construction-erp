@@ -25,7 +25,11 @@ consumer - keep this signature in sync with that page's ``AuditFilters``
 type when adding new params.
 """
 
+import hashlib
+import hmac
 import logging
+import secrets
+import time
 import uuid as _uuid_mod
 from typing import Any
 
@@ -33,12 +37,38 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import update
 
+from app.config import get_settings
 from app.core.audit import (
     AuditEntry,
     count_audit_entries,
     get_audit_entries,
 )
-from app.dependencies import CurrentUserId, RequirePermission, SessionDep
+from app.dependencies import CurrentUserId, CurrentUserPayload, RequirePermission, SessionDep
+
+_FALLBACK_REDACT_KEY = secrets.token_bytes(32)
+
+
+def _sign_redact_token(actor_uuid: _uuid_mod.UUID, user_id: str, scope_key: str, exp: int) -> str:
+    secret = (get_settings().jwt_secret or "").encode("utf-8") or _FALLBACK_REDACT_KEY
+    msg = f"redact-actor|{actor_uuid}|{user_id}|{scope_key}|{exp}".encode("utf-8")
+    sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+    return f"v1.{exp}.{sig}"
+
+
+def _verify_redact_token(token: str | None, actor_uuid: _uuid_mod.UUID, user_id: str, scope_key: str) -> bool:
+    if not token or not isinstance(token, str):
+        return False
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _sign_redact_token(actor_uuid, user_id, scope_key, exp)
+    return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
 router = APIRouter(prefix="/api/v1/audit", tags=["Audit"])
 logger = logging.getLogger(__name__)
@@ -58,10 +88,40 @@ def _entry_to_dict(entry: AuditEntry) -> dict[str, Any]:
     }
 
 
+def _resolve_audit_tenant_scope(payload: dict[str, Any] | None) -> tuple[bool, _uuid_mod.UUID | None]:
+    """Return ``(is_platform_admin, tenant_uuid)`` for audit endpoints.
+
+    Non-platform callers must have a valid tenant UUID so ``tenant_id IS NULL``
+    system/auth rows cannot leak across accounts via ``do_orm_execute``'s
+    mine-or-unowned predicate.
+    """
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
+
+    has_pa_claim = isinstance(payload, dict) and "is_platform_admin" in payload
+    has_tid_claim = isinstance(payload, dict) and "tenant_id" in payload
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else (is_platform_admin_request() is True)
+    if is_platform_admin:
+        return True, None
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+    if caller_tid is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant scope required to access audit logs",
+        )
+    try:
+        return False, _uuid_mod.UUID(str(caller_tid))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid tenant scope",
+        ) from exc
+
+
 @router.get("", response_model=list[dict[str, Any]])
 async def list_audit_entries(
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("audit.view")),
     entity_type: str | None = Query(default=None),
     entity_id: str | None = Query(default=None),
@@ -74,6 +134,7 @@ async def list_audit_entries(
     offset: int = Query(default=0, ge=0),
 ) -> list[dict[str, Any]]:
     """List audit log entries with optional filters (admin only)."""
+    _is_pa, tenant_uuid = _resolve_audit_tenant_scope(payload)
     entries = await get_audit_entries(
         session,
         entity_type=entity_type,
@@ -82,6 +143,7 @@ async def list_audit_entries(
         action=action,
         date_from=date_from,
         date_to=date_to,
+        tenant_id=tenant_uuid,
         sort=sort,
         limit=limit,
         offset=offset,
@@ -93,6 +155,7 @@ async def list_audit_entries(
 async def count_audit(
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("audit.view")),
     entity_type: str | None = Query(default=None),
     entity_id: str | None = Query(default=None),
@@ -102,6 +165,7 @@ async def count_audit(
     date_to: str | None = Query(default=None),
 ) -> dict[str, int]:
     """Total rows matching the current filter (used by the admin pager)."""
+    _is_pa, tenant_uuid = _resolve_audit_tenant_scope(payload)
     total = await count_audit_entries(
         session,
         entity_type=entity_type,
@@ -110,6 +174,7 @@ async def count_audit(
         action=action,
         date_from=date_from,
         date_to=date_to,
+        tenant_id=tenant_uuid,
     )
     return {"total": total}
 
@@ -120,15 +185,18 @@ async def entity_audit_trail(
     entity_id: str,
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("audit.view")),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> list[dict[str, Any]]:
     """Get the full audit trail for a specific entity."""
+    _is_pa, tenant_uuid = _resolve_audit_tenant_scope(payload)
     entries = await get_audit_entries(
         session,
         entity_type=entity_type,
         entity_id=entity_id,
+        tenant_id=tenant_uuid,
         limit=limit,
         offset=offset,
     )
@@ -172,6 +240,7 @@ def _activity_to_dict(row: Any) -> dict[str, Any]:
 async def get_timeline(
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     _perm: None = Depends(RequirePermission("audit.view")),
     entity_type: str | None = Query(default=None),
     entity_id: str | None = Query(default=None),
@@ -192,7 +261,10 @@ async def get_timeline(
 
     from app.core.audit_log import ActivityLog
 
+    _is_pa, tenant_uuid = _resolve_audit_tenant_scope(payload)
     stmt = select(ActivityLog)
+    if tenant_uuid is not None:
+        stmt = stmt.where(ActivityLog.tenant_id == tenant_uuid)
     if entity_type is not None:
         stmt = stmt.where(ActivityLog.entity_type == entity_type)
     if entity_id is not None:
@@ -239,6 +311,7 @@ class RedactActorRequest(BaseModel):
 async def redact_actor(
     session: SessionDep,
     _user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     body: RedactActorRequest = Body(...),
     _perm: None = Depends(RequirePermission("audit.redact")),
 ) -> dict[str, Any]:
@@ -249,10 +322,10 @@ async def redact_actor(
     to their actions.
 
     Two-step confirm: the first call (``commit=False``) returns the
-    preview count + a per-actor confirm token. The second call must
-    include that token and ``commit=True`` to actually run. This stops
-    accidental clicks but is still scriptable (a real GDPR runbook does
-    both calls back-to-back with the token piped between them).
+    preview count + a signed, time-limited, caller-and-scope-bound confirm
+    token. The second call must include that token and ``commit=True`` to
+    actually run. Non-platform admins are strictly scoped to their own
+    ``tenant_id``.
     """
     try:
         actor_uuid = _uuid_mod.UUID(body.actor_id)
@@ -261,6 +334,9 @@ async def redact_actor(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid actor_id - must be a UUID",
         ) from exc
+
+    is_platform_admin, tenant_uuid = _resolve_audit_tenant_scope(payload)
+    scope_key = "platform" if is_platform_admin else str(tenant_uuid)
 
     # Always count first so the response shape is identical between
     # preview and commit - the frontend hides ``preview`` vs ``redacted``
@@ -271,11 +347,12 @@ async def redact_actor(
     from app.core.audit_log import ActivityLog
 
     count_stmt = _select(func.count(ActivityLog.id)).where(ActivityLog.actor_id == actor_uuid)
+    if tenant_uuid is not None:
+        count_stmt = count_stmt.where(ActivityLog.tenant_id == tenant_uuid)
     affected = int((await session.execute(count_stmt)).scalar() or 0)
 
-    confirm_token = f"yes-{actor_uuid}"
-
     if not body.commit:
+        confirm_token = _sign_redact_token(actor_uuid, str(_user_id), scope_key, int(time.time()) + 600)
         return {
             "preview": affected,
             "confirm_token": confirm_token,
@@ -283,10 +360,10 @@ async def redact_actor(
             "actor_id": str(actor_uuid),
         }
 
-    if body.confirm != confirm_token:
+    if not _verify_redact_token(body.confirm, actor_uuid, str(_user_id), scope_key):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=("Confirmation token mismatch. POST again without ``commit`` to retrieve the current token."),
+            detail=("Confirmation token mismatch or expired. POST again without ``commit`` to retrieve a fresh token."),
         )
 
     redact_stmt = (
@@ -294,18 +371,21 @@ async def redact_actor(
         .where(ActivityLog.actor_id == actor_uuid)
         .values(actor_id=None, ip_address=None, user_agent=None)
     )
+    if tenant_uuid is not None:
+        redact_stmt = redact_stmt.where(ActivityLog.tenant_id == tenant_uuid)
     result = await session.execute(redact_stmt)
     await session.flush()
-    redacted = int(result.rowcount or affected)
+    redacted = int(result.rowcount) if result.rowcount is not None and result.rowcount >= 0 else 0
     logger.warning(
-        "GDPR redact-actor: actor_id=%s rows=%d by admin=%s",
+        "GDPR redact-actor: actor_id=%s tenant=%s rows=%d by admin=%s",
         actor_uuid,
+        scope_key,
         redacted,
         _user_id,
     )
     return {
         "preview": affected,
-        "confirm_token": confirm_token,
+        "confirm_token": body.confirm,
         "redacted": redacted,
         "actor_id": str(actor_uuid),
     }

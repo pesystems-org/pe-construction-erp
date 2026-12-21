@@ -33,7 +33,7 @@ from app.core.bulk_ops import BulkDeleteRequest
 from app.core.demo_placeholders import materialize_placeholder
 from app.core.i18n import get_locale
 from app.core.rate_limiter import upload_limiter
-from app.core.storage import is_within_safe_root, safe_data_roots
+from app.core.storage import is_cross_project_upload_path, is_within_safe_root, safe_data_roots
 from app.core.validation.messages import translate
 from app.dependencies import (
     CurrentUserId,
@@ -148,6 +148,87 @@ async def _verify_project_membership_or_404(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=translate("errors.project_not_found", locale=get_locale()),
         )
+
+
+async def _require_document_folder_access(
+    session,  # type: ignore[no-untyped-def]
+    project_id: uuid.UUID,
+    category: str | None,
+    user_id: str,
+    *,
+    write: bool = False,
+) -> str:
+    """Enforce folder-level read (or write) access on a document scope; 404 on denial."""
+    from app.modules.documents.folder_permissions_service import (
+        can_write,
+        folder_access_for,
+        kind_and_path_for_document,
+        require_read,
+    )
+
+    kind, path = kind_and_path_for_document(category)
+    role = await folder_access_for(
+        session,
+        project_id=project_id,
+        user_id=uuid.UUID(str(user_id)),
+        scope_kind=kind,
+        scope_path=path,
+    )
+    require_read(role)
+    if write and role != "owner" and not can_write(role):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+    return role  # type: ignore[return-value]
+
+
+async def _filter_readable_documents(
+    session,  # type: ignore[no-untyped-def]
+    doc_ids: list[uuid.UUID],
+    user_id: str,
+) -> set[uuid.UUID]:
+    """Return subset of ``doc_ids`` readable under folder permissions (fail-closed)."""
+    if not doc_ids:
+        return set()
+    from sqlalchemy import select as _select
+
+    from app.modules.documents.folder_permissions_service import (
+        folder_access_for,
+        kind_and_path_for_document,
+    )
+    from app.modules.documents.models import Document as _DocModel
+    from app.modules.projects.models import Project as _ProjModel
+
+    rows = (
+        await session.execute(
+            _select(_DocModel.id, _DocModel.project_id, _DocModel.category)
+            .join(_ProjModel, _ProjModel.id == _DocModel.project_id)
+            .where(_DocModel.id.in_(doc_ids))
+        )
+    ).all()
+    uid = uuid.UUID(str(user_id))
+    cache: dict[tuple[uuid.UUID, str, str | None], bool] = {}
+    readable: set[uuid.UUID] = set()
+    for doc_id, proj_id, cat in rows:
+        if proj_id is None:
+            continue
+        kind, path = kind_and_path_for_document(cat)
+        key = (proj_id, kind, path)
+        allowed = cache.get(key)
+        if allowed is None:
+            role = await folder_access_for(
+                session,
+                project_id=proj_id,
+                user_id=uid,
+                scope_kind=kind,
+                scope_path=path,
+            )
+            allowed = role is not None
+            cache[key] = allowed
+        if allowed:
+            readable.add(doc_id)
+    return readable
 
 
 def _doc_to_response(doc: object) -> DocumentResponse:
@@ -1073,6 +1154,32 @@ async def check_sheet_completeness(
     standard ``/v1/validation/reports/`` endpoints.
     """
     await verify_project_access(data.project_id, user_id, session)
+    if data.index_document_id is not None:
+        from app.modules.documents.folder_permissions_service import (
+            folder_access_for,
+            kind_and_path_for_document,
+        )
+        from app.modules.documents.models import Document as _DocModel
+
+        idx_doc = await session.get(_DocModel, data.index_document_id)
+        if idx_doc is None or idx_doc.project_id != data.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Index document not found",
+            )
+        idx_kind, idx_path = kind_and_path_for_document(idx_doc.category)
+        idx_role = await folder_access_for(
+            session,
+            project_id=data.project_id,
+            user_id=uuid.UUID(str(user_id)),
+            scope_kind=idx_kind,
+            scope_path=idx_path,
+        )
+        if idx_role is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Index document not found",
+            )
     try:
         result = await service.check_completeness(
             data.project_id,
@@ -1245,6 +1352,11 @@ async def list_bim_links(
             )
         await verify_project_access(model.project_id, user_id, session)
         links = await service.list_links_for_element(element_id)
+        if links:
+            readable_ids = await _filter_readable_documents(
+                session, [link.document_id for link in links], user_id
+            )
+            links = [link for link in links if link.document_id in readable_ids]
     else:
         assert document_id is not None  # narrowing for type-checkers
         doc = await session.get(_DocModel, document_id)
@@ -1254,6 +1366,7 @@ async def list_bim_links(
                 detail="Document not found",
             )
         await verify_project_access(doc.project_id, user_id, session)
+        await _require_document_folder_access(session, doc.project_id, doc.category, user_id)
         links = await service.list_links_for_document(document_id)
 
     items = [_bim_link_to_response(link) for link in links]
@@ -1290,6 +1403,7 @@ async def create_bim_link(
             detail="Document not found",
         )
     await verify_project_access(doc.project_id, user_id, session)
+    await _require_document_folder_access(session, doc.project_id, doc.category, user_id, write=True)
 
     element = await session.get(BIMElement, payload.bim_element_id)
     if element is None:
@@ -1346,6 +1460,7 @@ async def delete_bim_link(
             detail="DocumentBIMLink not found",
         )
     await verify_project_access(doc.project_id, user_id, session)
+    await _require_document_folder_access(session, doc.project_id, doc.category, user_id, write=True)
     await service.delete_link(link_id)
 
 
@@ -1368,18 +1483,62 @@ async def batch_delete_documents(
     from sqlalchemy import select as _select
 
     from app.core.bulk_ops import bulk_delete
+    from app.dependencies import accessible_project_ids
+    from app.modules.documents.folder_permissions_service import (
+        can_write,
+        folder_access_for,
+        kind_and_path_for_document,
+    )
     from app.modules.documents.models import Document
-    from app.modules.projects.repository import ProjectRepository
+    from app.modules.projects.models import Project as _ProjModel
 
-    proj_repo = ProjectRepository(session)
-    owned_projects, _ = await proj_repo.list_for_user(owner_id=user_id, offset=0, limit=10000, exclude_archived=False)
-    owned_project_ids = {str(p.id) for p in owned_projects}
+    try:
+        caller_uid = uuid.UUID(str(user_id))
+    except (ValueError, TypeError):
+        return {"requested": len(body.ids), "deleted": 0}
 
+    accessible_ids = await accessible_project_ids(session, user_id)
     rows = (
-        await session.execute(_select(Document.id, Document.project_id, Document.name).where(Document.id.in_(body.ids)))
+        await session.execute(
+            _select(
+                Document.id,
+                Document.project_id,
+                Document.name,
+                Document.category,
+                Document.uploaded_by,
+            )
+            .join(_ProjModel, _ProjModel.id == Document.project_id)
+            .where(Document.id.in_(body.ids))
+        )
     ).all()
-    allowed = [r[0] for r in rows if str(r[1]) in owned_project_ids]
-    name_by_id = {r[0]: r[2] for r in rows if str(r[1]) in owned_project_ids}
+    role_cache: dict[tuple[uuid.UUID, str, str | None], str | None] = {}
+    allowed: list[uuid.UUID] = []
+    name_by_id: dict[uuid.UUID, str] = {}
+    user_id_str = str(user_id)
+    for doc_id, proj_id, doc_name, category, uploaded_by in rows:
+        if proj_id is None:
+            continue
+        if accessible_ids is not None and proj_id not in accessible_ids:
+            continue
+        kind, path = kind_and_path_for_document(category)
+        key = (proj_id, kind, path)
+        if key not in role_cache:
+            role_cache[key] = await folder_access_for(
+                session,
+                project_id=proj_id,
+                user_id=caller_uid,
+                scope_kind=kind,
+                scope_path=path,
+            )
+        role = role_cache[key]
+        if role is None or (role != "owner" and not can_write(role)):
+            continue
+        if role == "editor":
+            uploaded_by_str = str(uploaded_by or "")
+            if uploaded_by_str and uploaded_by_str != user_id_str:
+                continue
+        allowed.append(doc_id)
+        name_by_id[doc_id] = doc_name
 
     # Audit log BEFORE the bulk delete so the rows still reference a
     # live document_id. The FK cascade wipes them along with the parent,
@@ -1501,13 +1660,30 @@ async def serve_share_link_file(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found on disk",
         )
-    file_path = (raw if raw.is_absolute() else upload_base / raw).resolve()
+    try:
+        is_abs = bool(raw.is_absolute() or raw.root)
+        candidate = raw if is_abs else upload_base / raw
+        if candidate.is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Symlinks not permitted",
+            )
+        file_path = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found on disk",
+        ) from exc
 
     # Accept UPLOAD_BASE plus the platform-wide safe data roots, so a file
     # uploaded under an earlier release's data dir still resolves (mirrors the
     # authenticated download route). is_within_safe_root preserves the
     # case-fold + symlink-escape protection of relative_to.
-    if not is_within_safe_root(file_path, extra_roots=[upload_base]):
+    if (
+        (not is_abs and not file_path.is_relative_to(upload_base))
+        or not is_within_safe_root(file_path, extra_roots=[upload_base])
+        or is_cross_project_upload_path(file_path, upload_base, doc.project_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found on disk",
@@ -1638,6 +1814,22 @@ async def download_document(
     """
     doc = await service.get_document(document_id)
     await verify_project_access(doc.project_id, user_id, session)
+
+    from app.modules.documents.folder_permissions_service import (
+        folder_access_for,
+        kind_and_path_for_document,
+        require_read,
+    )
+
+    kind, path = kind_and_path_for_document(doc.category)
+    role = await folder_access_for(
+        session,
+        project_id=doc.project_id,
+        user_id=uuid.UUID(str(user_id)),
+        scope_kind=kind,
+        scope_path=path,
+    )
+    require_read(role)
     upload_base = Path(UPLOAD_BASE).resolve()
     meta = getattr(doc, "metadata_", None) or {}
     is_demo = bool(meta.get("is_demo"))
@@ -1663,16 +1855,35 @@ async def download_document(
     # (real uploads). Normalize relatives against UPLOAD_BASE before resolving
     # so they don't escape the base via CWD.
     raw = Path(doc.file_path) if doc.file_path else None
+    is_abs = True
     if raw is None:
         file_path = (upload_base / "demo" / f"{doc.id}{_placeholder_suffix(doc)}").resolve()
     else:
-        file_path = (raw if raw.is_absolute() else upload_base / raw).resolve()
+        try:
+            is_abs = bool(raw.is_absolute() or raw.root)
+            candidate = raw if is_abs else upload_base / raw
+            if candidate.is_symlink():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Symlinks not permitted",
+                )
+            file_path = candidate.resolve()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="File not found on disk",
+            ) from exc
 
-    # Security: path must resolve inside a directory the platform owns. The
-    # blob may legitimately live under a sibling root (a /files mirror document
-    # points at the dwg-takeoff or takeoff upload dir, not UPLOAD_BASE), so we
-    # accept UPLOAD_BASE plus the platform-wide safe data roots. ``relative_to``
-    # (not ``str.startswith``) defeats Windows case-fold and symlink escapes.
+    # Security: path must resolve inside a directory the platform owns. Relative
+    # paths must stay under UPLOAD_BASE and may never address another project's
+    # UUID folder (hard 404 so placeholder_eligible cannot mask an attack).
+    if (not is_abs and not file_path.is_relative_to(upload_base)) or is_cross_project_upload_path(
+        file_path, upload_base, doc.project_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found on disk",
+        )
     contained = is_within_safe_root(file_path, extra_roots=[upload_base])
 
     if not contained:
@@ -1785,6 +1996,44 @@ async def update_document(
     """
     existing = await service.get_document(document_id)
     await verify_project_access(existing.project_id, user_id, session)
+
+    from app.modules.documents.folder_permissions_service import (
+        can_write,
+        folder_access_for,
+        kind_and_path_for_document,
+        require_read,
+    )
+
+    kind, path = kind_and_path_for_document(existing.category)
+    role = await folder_access_for(
+        session,
+        project_id=existing.project_id,
+        user_id=uuid.UUID(str(user_id)),
+        scope_kind=kind,
+        scope_path=path,
+    )
+    require_read(role)
+    if role != "owner" and not can_write(role):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+    if data.category is not None and data.category != existing.category:
+        dest_kind, dest_path = kind_and_path_for_document(data.category)
+        if (dest_kind, dest_path) != (kind, path):
+            dest_role = await folder_access_for(
+                session,
+                project_id=existing.project_id,
+                user_id=uuid.UUID(str(user_id)),
+                scope_kind=dest_kind,
+                scope_path=dest_path,
+            )
+            require_read(dest_role)
+            if dest_role != "owner" and not can_write(dest_role):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Not found",
+                )
     doc = await service.update_document(
         document_id,
         data,
@@ -2011,6 +2260,7 @@ async def list_document_activity(
 
     existing = await service.get_document(document_id)
     await verify_project_access(existing.project_id, user_id, session)
+    await _require_document_folder_access(session, existing.project_id, existing.category, user_id)
     rows, total = await list_activity(session, document_id, limit=limit)
     return DocumentActivityListResponse(
         items=[DocumentActivityResponse.model_validate(r) for r in rows],
@@ -2048,6 +2298,7 @@ async def create_document_share_link(
 
     existing = await service.get_document(document_id)
     await verify_project_access(existing.project_id, user_id, session)
+    await _require_document_folder_access(session, existing.project_id, existing.category, user_id, write=True)
 
     try:
         created_by_uuid = uuid.UUID(str(user_id))
@@ -2090,6 +2341,7 @@ async def list_document_share_links(
 
     existing = await service.get_document(document_id)
     await verify_project_access(existing.project_id, user_id, session)
+    await _require_document_folder_access(session, existing.project_id, existing.category, user_id, write=True)
     links = await list_share_links_for_document(session, document_id)
     return [
         ShareLinkListItem(
@@ -2127,6 +2379,7 @@ async def revoke_document_share_link(
 
     existing = await service.get_document(document_id)
     await verify_project_access(existing.project_id, user_id, session)
+    await _require_document_folder_access(session, existing.project_id, existing.category, user_id, write=True)
     await revoke_share_link(session, link_id=link_id, document_id=document_id)
 
 
@@ -2179,6 +2432,7 @@ async def documents_similar(
     # sibling /{id}/* endpoint enforces it.
     if row.project_id is not None:
         await _verify_project_membership_or_404(row.project_id, _user_id, session)
+        await _require_document_folder_access(session, row.project_id, row.category, _user_id)
 
     project_id = str(row.project_id) if row.project_id is not None else None
     # Restrict cross-project hits to projects the caller may access so the
@@ -2193,6 +2447,16 @@ async def documents_similar(
         limit=limit,
         allowed_project_ids=allowed,
     )
+    if hits:
+        hit_uuids: list[uuid.UUID] = []
+        for h in hits:
+            try:
+                hit_uuids.append(uuid.UUID(str(h.id)))
+            except (ValueError, TypeError):
+                continue
+        readable_ids = await _filter_readable_documents(session, hit_uuids, _user_id)
+        readable_strs = {str(i) for i in readable_ids}
+        hits = [h for h in hits if str(h.id) in readable_strs]
     return {
         "source_id": str(document_id),
         "limit": limit,

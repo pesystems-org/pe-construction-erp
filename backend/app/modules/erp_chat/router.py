@@ -205,9 +205,9 @@ async def delete_session(
 # ``/vector/status/`` + ``/vector/reindex/`` are wired via the shared
 # factory (see ``include_router`` at the bottom of this file).  Chat
 # messages are scoped via a join through ``ChatSession.project_id``, so
-# we pass a custom loader.  These endpoints have no module-permission
-# check - any authenticated user can inspect / rebuild chat embeddings,
-# preserving the original behaviour.
+# we pass a custom statement factory.  Both endpoints require
+# ``erp_chat.admin`` (manager+) because ``_chat_statement`` covers all
+# users' chat sessions in a project.
 
 
 @router.get("/messages/{message_id}/similar/")
@@ -391,8 +391,8 @@ router.include_router(
         collection=COLLECTION_CHAT,
         adapter=_chat_message_adapter,
         statement_factory=_chat_statement,
-        read_permission=None,
-        write_permission=None,
+        read_permission="erp_chat.admin",
+        write_permission="erp_chat.admin",
     )
 )
 

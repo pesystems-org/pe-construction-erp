@@ -6839,9 +6839,11 @@ async def handle_export_tender_zip(session: AsyncSession, args: dict[str, Any], 
         exports_root = Path(__file__).resolve().parents[5] / "erp-data" / "exports"
         exports_root.mkdir(parents=True, exist_ok=True)
 
-        # Write path: an output_dir outside this checkout falls back to the
-        # canonical exports dir - the lane never writes into a foreign tree.
-        out_dir = sandbox_confined_dir(args.get("output_dir")) or exports_root / f"{tid_tag}_{boq_id_raw[:8]}"
+        # Write path: confine to a strict subdirectory under <checkout>/erp-data/exports
+        # so generation, zip download, and open-export-folder share the same boundary.
+        from app.modules.boq.tender_package import exports_confined_dir
+
+        out_dir = exports_confined_dir(args.get("output_dir")) or exports_root / f"{tid_tag}_{boq_id_raw[:8]}"
         package_files = [
             "КСС.xlsx",
             "анализни_цени.xlsx",
@@ -6863,6 +6865,8 @@ async def handle_export_tender_zip(session: AsyncSession, args: dict[str, Any], 
                 search_roots=args.get("search_roots"),
             )
             audit = await generate_boq_tender_package(session, boq_id_raw, req)
+            if audit and audit.get("output_dir"):
+                out_dir = Path(str(audit["output_dir"]))
             generated = True
             missing = [f for f in package_files if not (out_dir / f).exists()]
             if missing:

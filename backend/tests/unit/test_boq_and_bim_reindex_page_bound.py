@@ -44,7 +44,7 @@ pytestmark = pytest.mark.asyncio
 
 PAGE = 7
 ROWS = 25
-ADMIN = {"role": "admin"}
+ADMIN = {"role": "admin", "is_platform_admin": True}
 
 
 class _Row:
@@ -142,8 +142,8 @@ async def _call_boq(session: Any, purge_first: bool) -> dict[str, Any]:
 
 
 async def _call_bim(session: Any, purge_first: bool) -> dict[str, Any]:
-    """Tenant-wide BIM reindex: no filter, so no per-object access check."""
-    return await bim_router.bim_vector_reindex(session, None, None, None, purge_first)
+    """Tenant-wide BIM reindex: no filter, so the platform-admin branch of the gate."""
+    return await bim_router.bim_vector_reindex(session, None, ADMIN, None, None, purge_first)
 
 
 ENDPOINTS = [pytest.param(_call_boq, id="boq_positions"), pytest.param(_call_bim, id="bim_elements")]
@@ -331,7 +331,25 @@ async def test_the_bim_gate_still_runs_before_any_read(monkeypatch: pytest.Monke
     session = _RecordingSession()
     project_id = uuid.uuid4()
     with pytest.raises(PermissionError):
-        await bim_router.bim_vector_reindex(session, None, project_id, None, False)
+        await bim_router.bim_vector_reindex(session, None, ADMIN, project_id, None, False)
 
     assert seen == [project_id]
     assert session.statements == [], "the endpoint read rows before deciding the caller was allowed to"
+
+
+async def test_the_bim_gate_refuses_unfiltered_reindex_to_non_platform_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    _bound(monkeypatch)
+    session = _RecordingSession()
+    for bad_payload in (
+        {"role": "admin", "is_platform_admin": False},
+        {"role": "admin", "is_platform_admin": 1},
+        {"role": "estimator"},
+    ):
+        with pytest.raises(HTTPException) as raised:
+            await bim_router.bim_vector_reindex(session, None, bad_payload, None, None, False)
+        assert raised.value.status_code == 403
+    assert session.statements == []

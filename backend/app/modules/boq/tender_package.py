@@ -123,6 +123,23 @@ def sandbox_confined_dir(raw: Any) -> Path | None:
     return p
 
 
+def exports_confined_dir(raw: Any) -> Path | None:
+    """Resolve a caller-supplied directory to a strict subdirectory INSIDE
+    ``<checkout>/erp-data/exports``; ``None`` otherwise."""
+    exports_root = (_checkout_root() / "erp-data" / "exports").resolve()
+    cand = sandbox_confined_dir(raw)
+    if cand is None:
+        return None
+    try:
+        cand = cand.resolve()
+        if cand == exports_root:
+            return None
+        cand.relative_to(exports_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return cand
+
+
 def eop_search_roots(search_roots: Any = None) -> list[Path]:
     """Ordered dirs scanned for a tender's on-disk document tree.
 
@@ -1455,13 +1472,11 @@ async def generate_boq_tender_package(
     tid_tag = re.sub(r"[^0-9A-Za-z_-]", "", str(req.tender_id or "BOQ"))
     raw_out = (req.output_dir or "").strip()
     is_gabrovo_115 = leaf_count == 115 and ("610421" in tid_tag or "gab" in boq_name.lower())
-    # Checkout-containment gate: a caller-supplied output_dir only holds when it
-    # resolves INSIDE this checkout. Any foreign path (another checkout's tree,
-    # a sibling clone, a UNC share) falls back to this checkout's exports dir -
-    # the returned audit's output_dir/files report where files actually landed.
-    out_dir = sandbox_confined_dir(raw_out) or (
-        _checkout_root() / "erp-data" / "exports" / f"{tid_tag}_{str(boq_id)[:8]}"
-    )
+    # Exports-root containment gate: a caller-supplied output_dir only holds when
+    # it resolves to a strict subdirectory INSIDE <checkout>/erp-data/exports,
+    # matching download and open-export-folder endpoints.
+    exports_root = (_checkout_root() / "erp-data" / "exports").resolve()
+    out_dir = exports_confined_dir(raw_out) or (exports_root / f"{tid_tag}_{str(boq_id)[:8]}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     gab_kss = out_dir / "КСС.xlsx"

@@ -297,9 +297,13 @@ async def apply_permission_preset(
 
     for key, current_role in snapshot.items():
         desired = rule(key)
-        # Hard guard: never demote admin-only system permissions below
-        # admin. The preset rules already respect this for ``system.*``
-        # keys, but the explicit guard makes the invariant local.
+        # Hard guard: never let a shape-based preset downgrade any permission
+        # below its module-registered baseline role (protects all ADMIN/MANAGER
+        # keys such as users.create, module_builder.install, backup.admin, etc.).
+        baseline = permission_registry.get_baseline_role(key)
+        if baseline is not None and ROLE_HIERARCHY.get(desired, -999) < ROLE_HIERARCHY.get(baseline, 999):
+            desired = baseline
+        # Hard guard: never demote admin-only system permissions below admin.
         if _is_admin_lockout(key, desired):
             desired = Role.ADMIN
         if desired != current_role:

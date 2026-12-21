@@ -169,6 +169,16 @@ class RevisionCreate(BaseModel):
     change_summary: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("storage_key")
+    @classmethod
+    def _validate_storage_key(cls, value: str | None) -> str | None:
+        if value is not None:
+            from app.core.storage import is_safe_storage_key
+
+            if not is_safe_storage_key(value):
+                raise ValueError("storage_key must be a safe relative storage key")
+        return value
+
 
 # ── Revision Response ────────────────────────────────────────────────────
 

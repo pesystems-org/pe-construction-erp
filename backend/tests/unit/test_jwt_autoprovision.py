@@ -38,6 +38,8 @@ _STRONG = "s3cure-" + "x" * 40
 # around every test so a direct ``os.environ`` write by the helper (it exports
 # JWT_SECRET without going through monkeypatch) can't leak between tests.
 _MANAGED = (
+    "JWT_SECRET_FILE",
+    "OE_JWT_SECRET_FILE",
     "JWT_SECRET",
     "OE_JWT_SECRET",
     "APP_ENV",
@@ -201,3 +203,72 @@ class TestEnsurePersistentJwtSecret:
         secret = os.environ["JWT_SECRET"]
         assert secret != "tiny"
         assert len(secret) >= _JWT_SECRET_MIN_LENGTH
+
+
+class TestJwtSecretFile:
+    """Permanent regression checks for ``JWT_SECRET_FILE`` / ``OE_JWT_SECRET_FILE``."""
+
+    def test_valid_file_populates_settings_and_beats_inline_env(self, tmp_path: pathlib.Path) -> None:
+        from app.config import Settings
+
+        file_val = "f" * 44
+        key_file = tmp_path / "jwt.key"
+        key_file.write_text("\ufeff" + file_val + "\n", encoding="utf-8")
+        os.environ["APP_ENV"] = "production"
+        os.environ["OE_JWT_SECRET_FILE"] = str(key_file)
+        assert Settings().jwt_secret == file_val
+
+        os.environ["JWT_SECRET"] = "i" * 44
+        assert Settings().jwt_secret == file_val
+
+    def test_explicit_init_kwarg_beats_secret_file(self, tmp_path: pathlib.Path) -> None:
+        from app.config import Settings
+
+        key_file = tmp_path / "jwt.key"
+        key_file.write_text("f" * 44, encoding="utf-8")
+        os.environ["APP_ENV"] = "production"
+        os.environ["OE_JWT_SECRET_FILE"] = str(key_file)
+        assert Settings(jwt_secret="k" * 44).jwt_secret == "k" * 44
+        with pytest.raises(RuntimeError, match="weak default"):
+            Settings(app_env="production", jwt_secret="change-me")
+
+    def test_missing_file_fails_closed_even_in_development(self, tmp_path: pathlib.Path) -> None:
+        from app.config import Settings
+
+        os.environ["APP_ENV"] = "development"
+        missing = tmp_path / "pasted-secret-marker.key"
+        os.environ["OE_JWT_SECRET_FILE"] = str(missing)
+        with pytest.raises(RuntimeError, match="OE_JWT_SECRET_FILE") as exc:
+            Settings()
+        assert "pasted-secret-marker" not in str(exc.value)
+        assert exc.value.__cause__ is None
+
+    def test_empty_file_fails_closed(self, tmp_path: pathlib.Path) -> None:
+        from app.config import Settings
+
+        key_file = tmp_path / "empty.key"
+        key_file.write_text("   \n", encoding="utf-8")
+        os.environ["OE_JWT_SECRET_FILE"] = str(key_file)
+        with pytest.raises(RuntimeError, match="empty"):
+            Settings()
+
+    def test_known_weak_file_fails_closed_without_echoing_path(self, tmp_path: pathlib.Path) -> None:
+        from app.config import _JWT_KNOWN_WEAK_SECRETS, Settings
+
+        key_file = tmp_path / "weak.key"
+        key_file.write_bytes(b"\xef\xbb\xbf" + next(iter(_JWT_KNOWN_WEAK_SECRETS)).encode("utf-8"))
+        os.environ["OE_JWT_SECRET_FILE"] = str(key_file)
+        with pytest.raises(RuntimeError, match="known-weak") as exc:
+            Settings()
+        assert str(key_file) not in str(exc.value)
+
+    def test_too_short_file_rejected_in_production_even_with_strong_inline(self, tmp_path: pathlib.Path) -> None:
+        from app.config import Settings
+
+        key_file = tmp_path / "short.key"
+        key_file.write_text("short12345", encoding="utf-8")
+        os.environ["APP_ENV"] = "production"
+        os.environ["OE_JWT_SECRET_FILE"] = str(key_file)
+        os.environ["JWT_SECRET"] = "i" * 44
+        with pytest.raises(RuntimeError, match="10 characters"):
+            Settings()

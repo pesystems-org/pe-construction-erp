@@ -238,6 +238,23 @@ def _userinfo_split_at_the_wrong_at_sign(url: str) -> bool:
         return False
 
 
+class _JwtSecretFileSource(PydanticBaseSettingsSource):
+    """Populate ``jwt_secret`` from ``JWT_SECRET_FILE`` / ``OE_JWT_SECRET_FILE``.
+
+    Sits between ``init_settings`` and ``env_settings`` so explicit Python
+    constructor kwargs (``Settings(jwt_secret=...)``) keep highest priority,
+    while a configured file secret wins over bang-mangled inline env vars and
+    fails closed in every environment when unreadable, empty, or known-weak.
+    """
+
+    def get_field_value(self, field: object, field_name: str) -> tuple[object, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, object]:
+        file_secret = _read_jwt_secret_file()
+        return {"jwt_secret": file_secret} if file_secret is not None else {}
+
+
 class Settings(BaseSettings):
     """OpenConstructionERP application settings."""
 
@@ -281,6 +298,7 @@ class Settings(BaseSettings):
         )
         return (
             init_settings,
+            _JwtSecretFileSource(settings_cls),
             env_settings,
             oe_prefixed_env,
             dotenv_settings,
@@ -977,16 +995,42 @@ def _jwt_secret_persist_dir() -> Path:
         return Path(".openestimate")
 
 
+def _read_jwt_secret_file() -> str | None:
+    """Read ``JWT_SECRET_FILE`` / ``OE_JWT_SECRET_FILE`` if set and non-empty.
+
+    Fails closed with ``RuntimeError`` when set to an unreadable, empty, or
+    known-weak file. Does not echo the path or file contents in error text in
+    case a secret was pasted into the variable by mistake.
+    """
+    for name in ("JWT_SECRET_FILE", "OE_JWT_SECRET_FILE"):
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        key_file = raw.strip()
+        if not key_file:
+            continue
+        try:
+            value = Path(key_file).read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"{name} is set but could not be read ({type(exc).__name__})") from None
+        if not value or jwt_secret_is_known_weak(value):
+            raise RuntimeError(f"{name} is empty or contains a known-weak secret")
+        return value
+    return None
+
+
 def _operator_supplied_jwt_secret() -> str | None:
     """Return a real operator-provided JWT secret from the environment.
 
-    Accepts either the bare ``JWT_SECRET`` or the brand-namespaced
-    ``OE_JWT_SECRET`` (both spellings populate ``Settings.jwt_secret``). A value
-    that is empty or a well-known weak placeholder counts as "not supplied", so
-    a zero-config deployment auto-provisions a strong secret instead. Any other
-    value is returned verbatim, with no length judgement, so an explicitly-set
-    but too-short secret still reaches the strict ``Settings`` validator and is
-    rejected in production rather than silently replaced.
+    Accepts ``JWT_SECRET_FILE`` / ``OE_JWT_SECRET_FILE`` first (failing closed on
+    unreadable/empty/known-weak files), then either the bare ``JWT_SECRET`` or
+    the brand-namespaced ``OE_JWT_SECRET`` (both spellings populate
+    ``Settings.jwt_secret``). A value that is empty or a well-known weak
+    placeholder counts as "not supplied", so a zero-config deployment
+    auto-provisions a strong secret instead. Any other value is returned
+    verbatim, with no length judgement, so an explicitly-set but too-short
+    secret still reaches the strict ``Settings`` validator and is rejected in
+    production rather than silently replaced.
 
     ``OE_JWT_SECRET_FILE`` / ``JWT_SECRET_FILE`` (a path to a file holding
     the secret) wins over the inline variables. The file variant exists
@@ -997,19 +1041,9 @@ def _operator_supplied_jwt_secret() -> str | None:
     Returns:
         The operator's secret, or ``None`` when none was meaningfully set.
     """
-    for name in ("JWT_SECRET_FILE", "OE_JWT_SECRET_FILE"):
-        raw = os.environ.get(name)
-        if raw is None:
-            continue
-        key_file = raw.strip()
-        if not key_file:
-            continue
-        try:
-            value = Path(key_file).read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if value and value not in _JWT_KNOWN_WEAK_SECRETS:
-            return value
+    file_secret = _read_jwt_secret_file()
+    if file_secret is not None:
+        return file_secret
     for name in ("JWT_SECRET", "OE_JWT_SECRET"):
         raw = os.environ.get(name)
         if raw is None:

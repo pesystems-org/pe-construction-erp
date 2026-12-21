@@ -49,7 +49,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -1761,6 +1761,76 @@ def safe_data_roots() -> list[Path]:
         if value:
             _add(Path(value))
     return roots
+
+
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def is_safe_storage_key(value: str) -> bool:
+    """Return True iff ``value`` is a safe relative forward-slash storage key.
+
+    Rejects empty/outer-whitespace strings, ASCII control chars, backslashes,
+    colons (drive letters, URL schemes, NTFS ADS), absolute POSIX/Windows/UNC
+    paths, empty/dot/trailing-dot/whitespace-padded segments (Win32
+    canonicalization aliases such as ``".. "``), and Windows reserved device
+    names (including trailing-space stems such as ``"CON .txt"``).
+    """
+    if not value or value != value.strip():
+        return False
+    if "\\" in value or ":" in value or value.startswith("/"):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    if PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute():
+        return False
+    for part in value.split("/"):
+        if not part or part != part.strip() or part.endswith("."):
+            return False
+        if part.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED_NAMES:
+            return False
+    return True
+
+
+def is_cross_project_upload_path(
+    file_path: Path,
+    upload_base: Path,
+    project_id: uuid.UUID | str | None,
+) -> bool:
+    """Return True iff ``file_path`` points into another project's UUID dir under ``upload_base``.
+
+    Preserves legitimate non-UUID shared/module subdirectories (``_shared``,
+    ``demo``, ``property_dev``, ``punchlist``) while blocking reads targeting a
+    different project's ``<uuid>/``, ``uploads/<uuid>/``, or ``cde/<uuid>/``.
+    """
+    resolved_base = upload_base.resolve()
+    if not file_path.is_relative_to(resolved_base):
+        return False
+    rel_parts = file_path.relative_to(resolved_base).parts
+    if not rel_parts:
+        return True
+    seg = rel_parts[1] if (len(rel_parts) >= 2 and rel_parts[0] in ("uploads", "cde")) else rel_parts[0]
+    try:
+        folder_pid = uuid.UUID(seg)
+    except ValueError:
+        return False
+    if project_id is None:
+        return True
+    try:
+        owner_pid = project_id if isinstance(project_id, uuid.UUID) else uuid.UUID(str(project_id))
+    except ValueError:
+        return True
+    return folder_pid != owner_pid
 
 
 def is_within_safe_root(path: Path, *, extra_roots: list[Path] | None = None) -> bool:

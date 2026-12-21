@@ -206,11 +206,28 @@ async def _render(endpoint: Any, service: _Service, preset: str | None) -> str:
     between the presets: all three round to three decimals today, so a sheet
     rendered under the wrong rules is otherwise identical to the right one.
     """
+    class _StubResult:
+        def __init__(self, row: tuple[Any, ...]) -> None:
+            self._row = row
+
+        def first(self) -> tuple[Any, ...]:
+            return self._row
+
+    class _StubSession:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def execute(self, _stmt: Any) -> _StubResult:
+            self._calls += 1
+            if self._calls == 1:
+                return _StubResult((uuid.uuid4(),))
+            return _StubResult(("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000099"))
+
     kwargs: dict[str, Any] = {
         "position_id": uuid.uuid4(),
         "user_id": "00000000-0000-0000-0000-000000000001",
-        "payload": {"role": "admin"},
-        "session": None,
+        "payload": {"role": "admin", "tenant_id": "00000000-0000-0000-0000-000000000099"},
+        "session": _StubSession(),
         "fmt": "markdown",
         "preset": preset,
         "service": service,

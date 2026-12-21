@@ -89,6 +89,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -271,7 +272,7 @@ def _get_service(session: SessionDep) -> BOQService:
     return BOQService(session)
 
 
-_BOQ_OWNER_TTL_CACHE: dict[tuple[str, str], float] = {}
+_BOQ_OWNER_TTL_CACHE: dict[tuple[str, str, str], float] = {}
 
 
 async def _verify_boq_owner(
@@ -282,17 +283,29 @@ async def _verify_boq_owner(
 ) -> None:
     """Load a BOQ, then its project, and verify the user has access.
 
-    Admins bypass the check. Grants access to the project owner and to
-    any user who is a team member of the project (added via add_project_member).
+    Loads BOQ -> Project before any admin check so account scoping on
+    ``Project`` (and the explicit ``tenant_id`` match below) applies to
+    account admins as well; only platform admins bypass tenant scoping.
+    Falls back to the bound ``RequestScope`` when a caller payload omits
+    ``tenant_id`` / ``is_platform_admin`` (e.g. ``erp_chat``). Fails closed
+    when ``Project.tenant_id`` is non-NULL and the caller has no matching
+    tenant claim or platform-admin flag.
+    Grants access to same-tenant admins, the project owner, and to any
+    user who is a team member of the project (added via add_project_member).
     Raises 404 (not 403) on denial to keep 'missing' and 'denied'
     indistinguishable, matching verify_project_access.
     """
-    if payload and payload.get("role") == "admin":
-        return
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
+
+    is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = bool(payload["is_platform_admin"]) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
     import time as _time
-    cache_k = (str(boq_id), str(user_id))
+    cache_k = (str(boq_id), str(user_id), str(caller_tid or ""))
     now_m = _time.monotonic()
-    if now_m - _BOQ_OWNER_TTL_CACHE.get(cache_k, -999.0) < 15.0:
+    if not is_admin and now_m - _BOQ_OWNER_TTL_CACHE.get(cache_k, -999.0) < 15.0:
         return
     from sqlalchemy import select
 
@@ -307,11 +320,24 @@ async def _verify_boq_owner(
     if boq_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
     project_id = boq_row[0]
-    owner_row = (await session.execute(select(Project.owner_id).where(Project.id == project_id))).first()
+    proj_tenant_col = getattr(Project, "tenant_id", None)
+    if proj_tenant_col is not None:
+        owner_row = (
+            await session.execute(select(Project.owner_id, proj_tenant_col).where(Project.id == project_id))
+        ).first()
+    else:
+        owner_row = (await session.execute(select(Project.owner_id).where(Project.id == project_id))).first()
     if owner_row is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=translate("errors.project_not_found", locale=get_locale())
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+    if proj_tenant_col is not None and not is_platform_admin:
+        proj_tenant_id = owner_row[1]
+        if proj_tenant_id is not None:
+            if caller_tid is None or str(proj_tenant_id).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+        elif caller_tid is not None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+    if is_admin and (is_platform_admin or caller_tid is not None or proj_tenant_col is None):
+        return
     if str(owner_row[0]) == user_id:
         _BOQ_OWNER_TTL_CACHE[cache_k] = now_m
         return
@@ -341,8 +367,14 @@ async def _verify_project_owner_for_boq(
     Treats archived (soft-deleted) projects as 404 - no operations on
     archived projects are permitted via this gateway.
     """
-    is_admin = bool(payload and payload.get("role") == "admin")
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
     from app.modules.projects.repository import ProjectRepository
+
+    is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
 
     project_repo = ProjectRepository(session)
     project = await project_repo.get_by_id(project_id)
@@ -350,7 +382,20 @@ async def _verify_project_owner_for_boq(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=translate("errors.project_not_found", locale=get_locale())
         )
-    if is_admin:
+    if not is_platform_admin:
+        proj_tenant_id = getattr(project, "tenant_id", None)
+        if proj_tenant_id is not None:
+            if caller_tid is None or str(proj_tenant_id).lower() != str(caller_tid).lower():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=translate("errors.project_not_found", locale=get_locale()),
+                )
+        elif caller_tid is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=translate("errors.project_not_found", locale=get_locale()),
+            )
+    if is_admin and (is_platform_admin or caller_tid is not None):
         return
     if str(project.owner_id) == user_id:
         return
@@ -407,13 +452,40 @@ async def _readable_projects_for_boq(
         return []
     from sqlalchemy import select
 
+    from app.modules.accounts.scope import current_account_id, current_scope
     from app.modules.projects.models import Project
 
-    rows = (
-        await session.execute(
-            select(Project.id, Project.owner_id, Project.status).where(Project.id.in_(project_ids)),
-        )
-    ).all()
+    is_admin = isinstance(payload, dict) and payload.get("role") == "admin"
+    has_pa_claim = isinstance(payload, dict) and "is_platform_admin" in payload
+    has_tid_claim = isinstance(payload, dict) and "tenant_id" in payload
+    if has_pa_claim:
+        is_platform_admin = payload["is_platform_admin"] is True
+    else:
+        scope = current_scope()
+        is_platform_admin = scope is not None and scope.is_platform_admin is True
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+
+    stmt = select(Project.id, Project.owner_id, Project.status, Project.tenant_id).where(Project.id.in_(project_ids))
+    caller_tid_uuid: uuid.UUID | None = None
+    if not is_platform_admin:
+        if caller_tid is None:
+            rows: list[Any] = []
+        else:
+            try:
+                caller_tid_uuid = caller_tid if isinstance(caller_tid, uuid.UUID) else uuid.UUID(str(caller_tid))
+            except (ValueError, TypeError):
+                rows = []
+            else:
+                stmt = stmt.where(Project.tenant_id == caller_tid_uuid)
+                rows = list((await session.execute(stmt)).all())
+    else:
+        rows = list((await session.execute(stmt)).all())
+    if not is_platform_admin and rows:
+        rows = [
+            row
+            for row in rows
+            if row[3] is not None and caller_tid_uuid is not None and str(row[3]).lower() == str(caller_tid_uuid).lower()
+        ]
     known = {row[0] for row in rows}
     not_found = [pid for pid in project_ids if pid not in known]
     if not_found:
@@ -433,9 +505,9 @@ async def _readable_projects_for_boq(
     owner_by_project = {row[0]: row[1] for row in rows if row[2] != "archived"}
 
     forbidden: list[uuid.UUID] = []
-    is_admin = bool(payload and payload.get("role") == "admin")
-    foreign = [pid for pid in project_ids if pid in owner_by_project and str(owner_by_project[pid]) != user_id]
-    if foreign and not is_admin:
+    can_bypass_owner = is_admin and (is_platform_admin or caller_tid_uuid is not None)
+    foreign = [pid for pid in project_ids if pid in owner_by_project and str(owner_by_project[pid]) != str(user_id)]
+    if foreign and not can_bypass_owner:
         try:
             uid: uuid.UUID | None = uuid.UUID(str(user_id))
         except (ValueError, TypeError):
@@ -13569,24 +13641,71 @@ async def submit_to_admin_inbox(
     response_model=None,
 )
 async def open_boq_export_folder(
+    request: Request,
     data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Open the given export directory on the host OS (Windows Explorer) when the operator clicks 'Отвори папката'."""
+    """Open the given export directory on the local Windows desktop when the operator clicks 'Отвори папката'."""
     import os as _os
     from pathlib import Path as _Path
 
+    from app.core.loopback import LOOPBACK_HOSTS, is_loopback_request, running_under_pytest
+    from app.modules.boq.tender_package import _checkout_root
+
+    # Allow the local Windows desktop stack even when APP_ENV=production
+    # (ops/erp.env runs :7200 in production mode), while rejecting remote peers,
+    # reverse-proxied/tunnelled requests (Caddy/cloudflared), and non-loopback Hosts.
+    if not is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Opening local folders is restricted to local desktop sessions")
+    hdrs = request.headers
+    if "cf-connecting-ip" in hdrs or "forwarded" in hdrs:
+        raise HTTPException(status_code=403, detail="Opening local folders is restricted to local desktop sessions")
+    for fwd_hdr in ("x-forwarded-for", "x-real-ip"):
+        raw_fwd = hdrs.get(fwd_hdr)
+        if raw_fwd:
+            hops = [h.strip() for h in raw_fwd.split(",") if h.strip()]
+            if not hops or any(h not in LOOPBACK_HOSTS for h in hops):
+                raise HTTPException(status_code=403, detail="Opening local folders is restricted to local desktop sessions")
+    raw_host = (hdrs.get("host") or "").strip().lower()
+    if raw_host.startswith("["):
+        host_only = raw_host.split("]", 1)[0] + "]"
+    else:
+        host_only = raw_host.rsplit(":", 1)[0] if ":" in raw_host else raw_host
+    allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
+    if running_under_pytest():
+        allowed_hosts.add("testserver")
+    if host_only not in allowed_hosts:
+        raise HTTPException(status_code=403, detail="Opening local folders is restricted to local desktop sessions")
+    if not hasattr(_os, "startfile"):
+        raise HTTPException(status_code=400, detail="Opening local folders is only supported on Windows desktop")
+
     folder = str((data or {}).get("folder_path") or "").strip()
-    if not folder:
+    if not folder or "\x00" in folder:
         raise HTTPException(status_code=400, detail="folder_path is required")
-    p = _Path(folder).resolve()
-    if not p.exists() or not p.is_dir():
-        raise HTTPException(status_code=404, detail=f"Folder not found: {p}")
+    # Reject UNC/network-share, NT-device (\??\), and URI paths BEFORE .resolve()
+    # or os.startfile() to avoid outbound SMB/NTLMv2 leaks on Windows.
+    if folder.startswith(("\\\\", "//", "\\??\\", "/??/")) or "://" in folder:
+        raise HTTPException(status_code=403, detail="folder_path is outside the exports root")
+    exports_root = (_checkout_root() / "erp-data" / "exports").resolve()
     try:
-        if hasattr(_os, "startfile"):
-            _os.startfile(str(p))  # type: ignore[attr-defined]
+        raw_p = _Path(folder)
+        if raw_p.drive.startswith(("\\\\", "//")) or not raw_p.is_absolute():
+            raise ValueError("must be an absolute local path")
+        if raw_p.drive.lower() != exports_root.drive.lower():
+            raise ValueError("foreign drive")
+        p = raw_p.resolve()
+        if p == exports_root:
+            raise ValueError("must be a subdirectory of exports root")
+        p.relative_to(exports_root)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=403, detail="folder_path is outside the exports root")
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(status_code=404, detail="Folder not found")
+    try:
+        _os.startfile(str(p))  # type: ignore[attr-defined]
         return {"opened": True, "folder_path": str(p)}
-    except Exception as exc:
-        return {"opened": False, "folder_path": str(p), "error": str(exc)}
+    except Exception:
+        _log.exception("open_boq_export_folder failed")
+        return {"opened": False, "folder_path": str(p), "error": "Failed to open export folder"}
 
 
 @router.post(
@@ -15546,12 +15665,18 @@ async def boq_vector_reindex(
     if boq_id is not None:
         await _verify_boq_owner(session, boq_id, _user_id, payload)
     elif project_id is not None:
-        await verify_project_access(project_id, _user_id, session)
-    elif not (payload and payload.get("role") == "admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="A full vector reindex requires an administrator.",
-        )
+        await _verify_project_owner_for_boq(session, project_id, _user_id, payload)
+    else:
+        from app.modules.accounts.scope import is_platform_admin_request
+
+        is_admin = bool(payload and payload.get("role") == "admin")
+        has_pa_claim = bool(payload and "is_platform_admin" in payload)
+        is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+        if not (is_admin and is_platform_admin):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A full vector reindex requires a platform administrator.",
+            )
 
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload

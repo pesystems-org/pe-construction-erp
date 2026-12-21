@@ -107,12 +107,15 @@ class PermissionRegistry:
     def __init__(self) -> None:
         # permission_name → minimum Role required
         self._permissions: dict[str, Role] = {}
+        # permission_name → module-registered baseline Role floor (presets never downgrade below this)
+        self._default_permissions: dict[str, Role] = {}
         # module_name → list of permission names
         self._module_permissions: dict[str, list[str]] = {}
 
     def register(self, permission: str, min_role: Role = Role.EDITOR) -> None:
         """Register a single permission with its minimum required role."""
         self._permissions[permission] = min_role
+        self._default_permissions[permission] = min_role
         logger.debug("Registered permission: %s (min_role=%s)", permission, min_role.value)
 
     def register_module_permissions(
@@ -129,6 +132,7 @@ class PermissionRegistry:
         self._module_permissions[module_name] = list(permissions.keys())
         for perm, min_role in permissions.items():
             self._permissions[perm] = min_role
+            self._default_permissions[perm] = min_role
         logger.info(
             "Registered %d permissions for module '%s'",
             len(permissions),
@@ -158,6 +162,7 @@ class PermissionRegistry:
         for perm in names:
             if perm not in still_owned:
                 self._permissions.pop(perm, None)
+                self._default_permissions.pop(perm, None)
         if names:
             logger.info("Unregistered %d permissions for module '%s'", len(names), module_name)
         return names
@@ -211,6 +216,7 @@ class PermissionRegistry:
     def clear(self) -> None:
         """Remove all permissions. Used in testing."""
         self._permissions.clear()
+        self._default_permissions.clear()
         self._module_permissions.clear()
 
     # ── Edit operations (used by the admin permissions matrix UI) ─────────
@@ -222,6 +228,10 @@ class PermissionRegistry:
     def get_min_role(self, permission: str) -> Role | None:
         """Return the minimum role required for ``permission`` or ``None``."""
         return self._permissions.get(permission)
+
+    def get_baseline_role(self, permission: str) -> Role | None:
+        """Return the module-registered baseline role floor for ``permission``."""
+        return self._default_permissions.get(permission)
 
     def set_min_role(self, permission: str, min_role: Role) -> Role:
         """Update the minimum role for an existing permission.
@@ -274,9 +284,21 @@ permission_registry = PermissionRegistry()
 # modules register new permissions.
 
 
+def _audit_preset_floor(key: str) -> Role | None:
+    """Keep audit permissions from being downgraded by generic shape presets."""
+    if not key.startswith("audit."):
+        return None
+    if key == "audit.view":
+        return Role.MANAGER
+    return Role.ADMIN
+
+
 def _viewer_default(key: str) -> Role:
     # Everything readable to viewers, structural changes manager+, system
-    # toggles admin-only.
+    # toggles and destructive/redaction audit ops admin-only.
+    floor = _audit_preset_floor(key)
+    if floor is not None:
+        return floor
     if key.startswith("system.") or key.endswith(".delete"):
         return Role.ADMIN if key.startswith("system.") else Role.MANAGER
     if any(key.endswith(s) for s in (".read", ".list", ".view", ".export")):
@@ -285,6 +307,9 @@ def _viewer_default(key: str) -> Role:
 
 
 def _editor_default(key: str) -> Role:
+    floor = _audit_preset_floor(key)
+    if floor is not None:
+        return floor
     if key.startswith("system."):
         return Role.ADMIN
     if key.endswith(".delete") or key.endswith(".approve") or key.endswith(".reject"):
@@ -295,6 +320,9 @@ def _editor_default(key: str) -> Role:
 
 
 def _manager_default(key: str) -> Role:
+    floor = _audit_preset_floor(key)
+    if floor is not None:
+        return floor
     if key.startswith("system."):
         return Role.ADMIN
     if any(key.endswith(s) for s in (".read", ".list", ".view", ".export")):

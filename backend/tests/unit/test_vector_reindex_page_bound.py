@@ -210,7 +210,7 @@ async def _reindex(
     monkeypatch.setattr(vector_routes, "reindex_collection", indexer)
     handler = _handler(statement_factory=_statement) if custom_scope else _handler(model=_VecRow)
     session = _RecordingSession(rows, release=release)
-    result = await handler(session, None, None, purge_first)
+    result = await handler(session, None, {"role": "admin", "is_platform_admin": True}, None, purge_first)
     return session, indexer, result
 
 

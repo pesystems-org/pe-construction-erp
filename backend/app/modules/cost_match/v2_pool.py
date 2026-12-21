@@ -191,7 +191,11 @@ async def _reconcile_disk_cache() -> None:
         return  # DB unreachable: workers seat the staged truth, same as today
     if live_fp is None or len(staged) < 4 or staged[2:] == live_fp.split():
         return
-    idx = await asyncio.to_thread(v2_adapter._load_pickle, cache)
+    try:
+        idx = await asyncio.to_thread(v2_adapter._load_pickle, cache)
+    except Exception as exc:
+        log.warning("v2 pool boot reconcile: corrupt/rejected cache (%s) - skipping", type(exc).__name__)
+        return
     if idx is None:
         return  # staged rows failed the staged-row guards; workers fail loud
     try:

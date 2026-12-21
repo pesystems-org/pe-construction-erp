@@ -181,22 +181,84 @@ def _load_pickle(path: Path) -> SignatureIndex | None:
     whose dict_hash disagrees with the runtime invalidates the WHOLE cache:
     seating a subset would under-recall without any visible error. The DB
     lane re-signs every row live and is the honest fallback.
+
+    Uses a strict allowlist ``Unpickler`` (no dynamic imports, only
+    ``CorpusRow``, ``Signature``, and ``Decimal``) so a tampered cache file
+    cannot execute arbitrary code during deserialization.
     """
+    import copyreg
     import pickle
 
-    with path.open("rb") as f:
-        staged = pickle.load(f)
+    from app.modules.cost_match.sign import Signature as _Sig
+
+    _ALLOWED_GLOBALS: dict[tuple[str, str], object] = {
+        ("app.modules.cost_match.index", "CorpusRow"): CorpusRow,
+        ("app.modules.cost_match.sign", "Signature"): _Sig,
+        ("decimal", "Decimal"): Decimal,
+    }
+
+    class _SafeIndexUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> object:
+            obj = _ALLOWED_GLOBALS.get((module, name))
+            if obj is None:
+                raise pickle.UnpicklingError(f"Disallowed pickle global: {module!r}.{name!r}")
+            return obj
+
+    copyreg.clear_extension_cache()
+    _snap_row = dict(CorpusRow.__dict__)
+    _snap_sig = dict(_Sig.__dict__)
+    _slot_attrs = ("__name__", "__qualname__", "__module__")
+    _snap_row_slots = {a: getattr(CorpusRow, a) for a in _slot_attrs}
+    _snap_sig_slots = {a: getattr(_Sig, a) for a in _slot_attrs}
+    try:
+        with path.open("rb") as f:
+            staged = _SafeIndexUnpickler(f).load()
+    finally:
+        # Defeat class-level BUILD opcode mutation of heap types (dict + type slots).
+        for cls_obj, snap, slot_snap in (
+            (CorpusRow, _snap_row, _snap_row_slots),
+            (_Sig, _snap_sig, _snap_sig_slots),
+        ):
+            for attr, val in slot_snap.items():
+                if getattr(cls_obj, attr) != val:
+                    try:
+                        setattr(cls_obj, attr, val)
+                    except (AttributeError, TypeError):
+                        pass
+            for attr, val in snap.items():
+                if attr in ("__dict__", "__weakref__"):
+                    continue
+                if cls_obj.__dict__.get(attr) is not val:
+                    try:
+                        setattr(cls_obj, attr, val)
+                    except (AttributeError, TypeError):
+                        pass
+            for attr in list(cls_obj.__dict__.keys()):
+                if attr not in snap:
+                    try:
+                        delattr(cls_obj, attr)
+                    except (AttributeError, TypeError):
+                        pass
+    if not isinstance(staged, list):
+        raise pickle.UnpicklingError("Index cache root must be a list")
     from app.modules.cost_match.vocab import dict_hash
 
     current = dict_hash()
     for row in staged:
-        if getattr(getattr(row, "sig", None), "dict_hash", None) != current:
+        if (
+            type(row) is not CorpusRow
+            or type(row.sig) is not _Sig
+            or type(row.meta) is not dict
+            or (row.rate is not None and type(row.rate) is not Decimal)
+        ):
+            raise pickle.UnpicklingError("Index cache row failed type validation")
+        if row.sig.dict_hash != current:
             return None
         # Meta-schema bumps invalidate the same way: a staged row written
         # before ``source``/``text``/``bidder`` was seated cannot prove its
         # provenance, its verbatim claim or whose offer it is, so the whole
         # cache is stale even when every signature is current.
-        meta = getattr(row, "meta", None) or {}
+        meta = row.meta
         if any(key not in meta for key in _REQUIRED_META):
             return None
     idx = SignatureIndex()
@@ -435,7 +497,11 @@ async def ensure_loaded() -> SignatureIndex:
                 and staged_fp[2:] == live_fp.split()
             )
             if cache_fresh:
-                idx = await asyncio.to_thread(_load_pickle, cache)
+                try:
+                    idx = await asyncio.to_thread(_load_pickle, cache)
+                except Exception as exc:
+                    _log.warning("v2 ensure_loaded: corrupt/rejected cache (%s) - rebuilding from DB", type(exc).__name__)
+                    idx = None
             elif live_fp is not None and len(staged_fp) >= 4:
                 # Corpus drifted since the bake, but the signatures under the
                 # pickle are still current (dict_hash validates per row inside
@@ -448,7 +514,11 @@ async def ensure_loaded() -> SignatureIndex:
                     "(staged=%s live=%s) - pickle seat + delta apply",
                     " ".join(staged_fp[2:]) or "none", live_fp,
                 )
-                idx = await asyncio.to_thread(_load_pickle, cache)
+                try:
+                    idx = await asyncio.to_thread(_load_pickle, cache)
+                except Exception as exc:
+                    _log.warning("v2 ensure_loaded: corrupt/rejected cache (%s) - rebuilding from DB", type(exc).__name__)
+                    idx = None
                 if idx is not None:
                     baked_ts = " ".join(staged_fp[3:])
                     try:

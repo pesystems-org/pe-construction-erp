@@ -71,7 +71,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import Select, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,7 +81,7 @@ from app.core.vector_index import (
     collection_status,
     reindex_collection,
 )
-from app.dependencies import CurrentUserId, RequirePermission, SessionDep
+from app.dependencies import CurrentUserId, CurrentUserPayload, RequirePermission, SessionDep
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +286,63 @@ async def reindex_statement_in_pages(
     }
 
 
+def _resolve_vector_scope(payload: dict[str, Any] | None) -> tuple[bool, bool, Any]:
+    """Return ``(is_admin, is_platform_admin, caller_tid)`` from payload/RequestScope."""
+    from app.modules.accounts.scope import current_account_id, current_scope
+
+    is_admin = isinstance(payload, dict) and payload.get("role") == "admin"
+    has_pa_claim = isinstance(payload, dict) and "is_platform_admin" in payload
+    has_tid_claim = isinstance(payload, dict) and "tenant_id" in payload
+    if has_pa_claim:
+        is_platform_admin = payload["is_platform_admin"] is True
+    else:
+        scope = current_scope()
+        is_platform_admin = scope is not None and scope.is_platform_admin is True
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+    return is_admin, is_platform_admin, caller_tid
+
+
+def require_platform_admin_for_vector_reindex(payload: dict[str, Any] | None) -> None:
+    """Gate unfiltered (cross-tenant) vector reindex passes to platform admins."""
+    is_admin, is_platform_admin, _caller_tid = _resolve_vector_scope(payload)
+    if not (is_admin and is_platform_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="A full vector reindex requires a platform administrator.",
+        )
+
+
+async def verify_project_access_for_vector_reindex(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    user_id: str | uuid.UUID | None,
+    payload: dict[str, Any] | None,
+) -> None:
+    """Verify project access plus explicit ``Project.tenant_id`` defense-in-depth."""
+    from app.modules.projects.models import Project
+    from app.modules.teams.access import is_project_member
+
+    is_admin, is_platform_admin, caller_tid = _resolve_vector_scope(payload)
+    project = (await session.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
+    if project is None or project.status == "archived":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if not is_platform_admin:
+        proj_tid = getattr(project, "tenant_id", None)
+        if caller_tid is None or proj_tid is None or str(proj_tid).lower() != str(caller_tid).lower():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if is_admin and (is_platform_admin or caller_tid is not None):
+        return
+    if user_id is not None and str(project.owner_id) == str(user_id):
+        return
+    try:
+        uid = uuid.UUID(str(user_id)) if user_id is not None else None
+    except (ValueError, TypeError):
+        uid = None
+    if uid is not None and await is_project_member(session, project_id, uid):
+        return
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+
 def create_vector_routes(
     *,
     collection: str,
@@ -363,14 +420,17 @@ def create_vector_routes(
     async def vector_reindex(
         session: SessionDep,
         _user_id: CurrentUserId,
+        payload: CurrentUserPayload,
         project_id: uuid.UUID | None = Query(default=None),
         purge_first: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Backfill this module's vector collection.
 
-        Pass ``?project_id=`` to scope the reindex to a single project.
-        Set ``?purge_first=true`` to drop the matching subset from the
-        vector store before re-encoding - useful after an embedding
+        Pass ``?project_id=`` to scope the reindex to a single project (caller
+        must have access to that project within their tenant).  Omitting
+        ``project_id`` runs a full cross-tenant pass and requires a platform
+        administrator.  Set ``?purge_first=true`` to drop the matching subset
+        from the vector store before re-encoding - useful after an embedding
         model change.
 
         The collection is walked in pages of ``_REINDEX_PAGE_ROWS``, each
@@ -379,6 +439,10 @@ def create_vector_routes(
         ``_REINDEX_MAX_ROWS`` is indexed up to that ceiling and the response
         says so: ``scanned`` next to ``cap`` and ``truncated``.
         """
+        if project_id is not None and (statement_factory is not None or project_id_attr):
+            await verify_project_access_for_vector_reindex(session, project_id, _user_id, payload)
+        else:
+            require_platform_admin_for_vector_reindex(payload)
         if statement_factory is not None:
             stmt = await statement_factory(session, project_id)
         else:

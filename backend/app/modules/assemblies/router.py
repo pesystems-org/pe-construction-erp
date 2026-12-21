@@ -65,13 +65,17 @@ def _get_service(session: SessionDep) -> AssemblyService:
 def _scope_owner_id(user_id: str, payload: dict | None) -> uuid.UUID | None:
     """Resolve the owner scope for collection/stats endpoints.
 
-    Admins (role claim == ``admin``) get ``None`` - an unscoped,
-    platform-wide view. Everyone else is pinned to their own ``owner_id``
-    so list + stats never leak another tenant's assemblies (the per-item
-    endpoints already 404 for non-owners; this closes the matching gap in
-    the collection / aggregate endpoints).
+    Because ``Assembly`` carries no ``tenant_id`` column (it inherits project
+    scoping), only platform admins get ``None`` (unscoped global view).
+    Everyone else - including non-platform account admins - is pinned to their
+    own ``owner_id`` so list + stats never leak another tenant's assemblies.
     """
-    if payload and payload.get("role") == "admin":
+    from app.modules.accounts.scope import is_platform_admin_request
+
+    is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    if is_admin and is_platform_admin:
         return None
     try:
         return uuid.UUID(str(user_id))
@@ -87,15 +91,23 @@ async def _verify_assembly_owner(
 ) -> None:
     """Load an assembly and verify ownership.
 
-    Admins bypass the check via the role claim on the JWT payload.
+    Loads the assembly before any admin check and resolves tenant ownership
+    via ``tenant_id`` (if mapped), ``Project.tenant_id`` (when linked), and/or
+    ``account_id_for_user(owner_id)`` (real ``Assembly`` ORM rows have no
+    ``tenant_id`` column because ``scope.py`` matches ``project_id`` first).
+    Only platform admins bypass tenant scoping.
 
     Returns 404 (not 403) on ownership mismatch so attackers cannot
     enumerate valid assembly UUIDs by probing for 403 responses.
     """
-    if payload and payload.get("role") == "admin":
-        return
-
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
     from app.modules.assemblies.repository import AssemblyRepository
+
+    is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
 
     repo = AssemblyRepository(session)
     assembly = await repo.get_by_id(assembly_id)
@@ -104,13 +116,66 @@ async def _verify_assembly_owner(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Assembly not found",
         )
-    # Legacy/global templates with no owner are readable only by admins (handled
-    # above). Treat as not-found for regular users to avoid leaking their ids.
-    if assembly.owner_id is None or str(assembly.owner_id) != str(user_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assembly not found",
-        )
+    if is_admin and is_platform_admin:
+        return
+
+    has_tenant_col = hasattr(type(assembly), "tenant_id") or ("tenant_id" in getattr(assembly, "__dict__", ()))
+    if has_tenant_col:
+        asm_tenant_id = getattr(assembly, "tenant_id", None)
+        if asm_tenant_id is not None:
+            if caller_tid is None or str(asm_tenant_id).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        elif caller_tid is not None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        if is_admin and caller_tid is not None:
+            return
+        if assembly.owner_id is None or str(assembly.owner_id) != str(user_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        return
+
+    # Real Assembly ORM row (no tenant_id column): derive tenant from
+    # linked Project and/or owner's AccountMembership.
+    from app.modules.accounts.service import account_id_for_user
+
+    resolved_tids: list[object] = []
+    if getattr(assembly, "project_id", None) is not None:
+        from app.modules.projects.repository import ProjectRepository
+
+        proj = await ProjectRepository(session).get_by_id(assembly.project_id)
+        if proj is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        proj_tid = getattr(proj, "tenant_id", None)
+        if proj_tid is not None:
+            if caller_tid is None or str(proj_tid).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+            resolved_tids.append(proj_tid)
+        elif caller_tid is not None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+
+    if assembly.owner_id is not None and str(assembly.owner_id) == str(user_id):
+        if caller_tid is not None:
+            owner_tid = await account_id_for_user(session, assembly.owner_id)
+            if owner_tid is None or str(owner_tid).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        return
+
+    if is_admin:
+        if caller_tid is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        if assembly.owner_id is not None:
+            owner_tid = await account_id_for_user(session, assembly.owner_id)
+            if owner_tid is None or str(owner_tid).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+            resolved_tids.append(owner_tid)
+        if not resolved_tids:
+            # Global template (owner_id=None, project_id=None): platform admins only.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assembly not found")
+        return
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Assembly not found",
+    )
 
 
 async def _verify_target_boq_owner(
@@ -124,12 +189,23 @@ async def _verify_target_boq_owner(
     Used by `apply_to_boq` to prevent cross-tenant injection of assembly
     positions into someone else's BOQ. Mirrors ``boq.router._verify_boq_owner``
     but lives here to avoid a circular import at module load time.
+    Loads BOQ -> Project before any admin check so account scoping on
+    ``Project`` (and the explicit ``tenant_id`` match below) applies to
+    account admins as well; only platform admins bypass tenant scoping.
+    Falls back to the bound ``RequestScope`` when a caller payload omits
+    ``tenant_id`` / ``is_platform_admin``. Fails closed when
+    ``Project.tenant_id`` is non-NULL and the caller has no matching tenant
+    claim or platform-admin flag. Returns uniform 404 ``"BOQ not found"``.
     """
-    if payload and payload.get("role") == "admin":
-        return
-
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
     from app.modules.boq.repository import BOQRepository
     from app.modules.projects.repository import ProjectRepository
+
+    is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
 
     boq_repo = BOQRepository(session)
     boq = await boq_repo.get_by_id(boq_id)
@@ -138,9 +214,17 @@ async def _verify_target_boq_owner(
     project_repo = ProjectRepository(session)
     project = await project_repo.get_by_id(boq.project_id)
     if project is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=translate("errors.project_not_found", locale=get_locale())
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+    has_tenant_col = hasattr(type(project), "tenant_id") or ("tenant_id" in getattr(project, "__dict__", ()))
+    if has_tenant_col and not is_platform_admin:
+        proj_tenant_id = getattr(project, "tenant_id", None)
+        if proj_tenant_id is not None:
+            if caller_tid is None or str(proj_tenant_id).lower() != str(caller_tid).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+        elif caller_tid is not None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
+    if is_admin and (is_platform_admin or caller_tid is not None or not has_tenant_col):
+        return
     if str(project.owner_id) != str(user_id):
         # 404 here too - don't let callers probe for valid BOQ ids.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="BOQ not found")
@@ -500,12 +584,44 @@ async def update_assembly(
 ) -> AssemblyResponse:
     """Update assembly metadata fields."""
     await _verify_assembly_owner(session, assembly_id, user_id, payload)
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
+
     is_admin = bool(payload and payload.get("role") == "admin")
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+    caller_is_admin = is_admin and is_platform_admin
+    if is_admin and not is_platform_admin:
+        if data.project_id is not None:
+            from app.modules.projects.repository import ProjectRepository
+
+            target_proj = await ProjectRepository(session).get_by_id(data.project_id)
+            if target_proj is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=translate("errors.project_not_found", locale=get_locale()),
+                )
+            pt = getattr(target_proj, "tenant_id", None)
+            if pt is not None:
+                if caller_tid is None or str(pt).lower() != str(caller_tid).lower():
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=translate("errors.project_not_found", locale=get_locale()),
+                    )
+            elif caller_tid is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=translate("errors.project_not_found", locale=get_locale()),
+                )
+            caller_is_admin = caller_tid is not None
+        else:
+            caller_is_admin = caller_tid is not None
     assembly = await service.update_assembly(
         assembly_id,
         data,
         caller_user_id=user_id,
-        caller_is_admin=is_admin,
+        caller_is_admin=caller_is_admin,
     )
     return _assembly_to_response(assembly, component_count=await _component_count_of(service, assembly))
 
@@ -884,8 +1000,28 @@ async def apply_template(
             detail=translate("errors.project_not_found", locale=get_locale()),
         )
 
+    from app.modules.accounts.scope import current_account_id, is_platform_admin_request
+
     is_admin = bool(payload and payload.get("role") == "admin")
-    if not is_admin and str(project.owner_id) != str(user_id):
+    has_pa_claim = bool(payload and "is_platform_admin" in payload)
+    has_tid_claim = bool(payload and "tenant_id" in payload)
+    is_platform_admin = (payload["is_platform_admin"] is True) if has_pa_claim else is_platform_admin_request()
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+    if not is_platform_admin:
+        proj_tid = getattr(project, "tenant_id", None)
+        if proj_tid is not None:
+            if caller_tid is None or str(proj_tid).lower() != str(caller_tid).lower():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=translate("errors.project_not_found", locale=get_locale()),
+                )
+        elif caller_tid is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=translate("errors.project_not_found", locale=get_locale()),
+            )
+    admin_ok = is_admin and (is_platform_admin or caller_tid is not None)
+    if not admin_ok and str(project.owner_id) != str(user_id):
         # 404 instead of 403 - don't leak project existence to attackers.
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

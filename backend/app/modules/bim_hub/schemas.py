@@ -165,6 +165,16 @@ class BIMModelCreate(BaseModel):
     # following the ``BIMUnitsMetadata`` schema above - see audit C2.
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("canonical_file_path")
+    @classmethod
+    def _validate_canonical_file_path(cls, value: str | None) -> str | None:
+        if value is not None:
+            from app.core.storage import is_safe_storage_key
+
+            if not is_safe_storage_key(value):
+                raise ValueError("canonical_file_path must be a safe relative storage key")
+        return value
+
 
 class CreateModelFromDocumentRequest(BaseModel):
     """Create a BIM model from a file already uploaded to Project Documents.
@@ -201,6 +211,16 @@ class BIMModelUpdate(BaseModel):
     parent_model_id: UUID | None = None
     error_message: str | None = None
     metadata: dict[str, Any] | None = None
+
+    @field_validator("canonical_file_path")
+    @classmethod
+    def _validate_canonical_file_path(cls, value: str | None) -> str | None:
+        if value is not None:
+            from app.core.storage import is_safe_storage_key
+
+            if not is_safe_storage_key(value):
+                raise ValueError("canonical_file_path must be a safe relative storage key")
+        return value
 
 
 class BIMModelResponse(BaseModel):

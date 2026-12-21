@@ -151,6 +151,7 @@ async def get_audit_entries(
     action: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    tenant_id: str | uuid.UUID | None = None,
     sort: str = "desc",
     limit: int = 50,
     offset: int = 0,
@@ -160,9 +161,19 @@ async def get_audit_entries(
     All filter parameters are optional - when omitted, that filter is not
     applied. ``date_from``/``date_to`` accept ISO-8601 strings (``Z``
     accepted as UTC). ``sort`` is ``"desc"`` (newest first, default) or
-    ``"asc"`` (oldest first).
+    ``"asc"`` (oldest first). When ``tenant_id`` is provided, only rows
+    matching that tenant (excluding ``NULL`` rows) are returned.
     """
     stmt = select(AuditEntry)
+    if tenant_id is not None:
+        tenant_col = getattr(AuditEntry, "tenant_id", None)
+        if tenant_col is None:
+            return []
+        try:
+            tenant_uuid = tenant_id if isinstance(tenant_id, uuid.UUID) else uuid.UUID(str(tenant_id))
+        except (ValueError, TypeError, AttributeError):
+            return []
+        stmt = stmt.where(tenant_col == tenant_uuid)
     if entity_type is not None:
         stmt = stmt.where(AuditEntry.entity_type == entity_type)
     if entity_id is not None:
@@ -196,12 +207,22 @@ async def count_audit_entries(
     action: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    tenant_id: str | uuid.UUID | None = None,
 ) -> int:
     """Count audit-log rows matching the same filter set as
     :func:`get_audit_entries`. Used by the admin UI to render
     "Showing 1-50 of 318" - the row paginator on the listing page.
     """
     stmt = select(func.count(AuditEntry.id))
+    if tenant_id is not None:
+        tenant_col = getattr(AuditEntry, "tenant_id", None)
+        if tenant_col is None:
+            return 0
+        try:
+            tenant_uuid = tenant_id if isinstance(tenant_id, uuid.UUID) else uuid.UUID(str(tenant_id))
+        except (ValueError, TypeError, AttributeError):
+            return 0
+        stmt = stmt.where(tenant_col == tenant_uuid)
     if entity_type is not None:
         stmt = stmt.where(AuditEntry.entity_type == entity_type)
     if entity_id is not None:
