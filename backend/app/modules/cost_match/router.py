@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.core.permissions import Role, permission_registry
-from app.dependencies import CurrentUserId, RequirePermission, RequireRole, SessionDep, verify_project_access, RequirePlatformAdmin
+from app.dependencies import CurrentUserId, RequirePermission, SessionDep, verify_project_access, RequirePlatformAdmin
 from app.modules.cost_match.manifest import manifest
 from app.modules.cost_match.models import (
     DECISION_STATES,
@@ -1376,7 +1376,7 @@ async def decide_result(
 @router.post(
     "/results/{result_id}/promote-operator-price",
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(RequireRole("admin"))],
+    dependencies=[Depends(RequirePlatformAdmin())],
 )
 async def promote_operator_price(
     result_id: uuid.UUID,

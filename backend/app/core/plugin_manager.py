@@ -111,14 +111,56 @@ class ModulePluginManager:
             return await self._install_from_zipfile(zf)
 
     async def install_from_url(self, url: str) -> ModuleInfo:
-        """Download and install a module from URL."""
+        """Download and install a module from URL (SSRF-guarded + DNS-pinned on every hop)."""
+        from urllib.parse import urljoin
+
+        from app.core.url_safety import resolve_and_validate_external_url_with_ip
+
         logger.info("Downloading module from %s", url)
+        current_url = url
+        max_download_bytes = 50 * 1024 * 1024
+        body_buf = BytesIO()
+        for _ in range(6):
+            pinned_url, host_header, sni_host = await resolve_and_validate_external_url_with_ip(current_url)
+            extensions = {"sni_hostname": sni_host} if sni_host else None
+            # Close each pinned socket so httpcore cannot reuse a TLS stream across
+            # two hostnames sharing a CDN IP (httpcore ignores sni_hostname in pool keys).
+            async with self._http.stream(
+                "GET",
+                pinned_url,
+                headers={"Host": host_header, "Connection": "close"},
+                extensions=extensions,
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError("Plugin download redirect missing Location header")
+                    current_url = urljoin(current_url, location)
+                    continue
+                resp.raise_for_status()
+                content_len = resp.headers.get("content-length")
+                if content_len:
+                    try:
+                        parsed_len = int(content_len)
+                    except ValueError:
+                        parsed_len = 0
+                    if parsed_len > max_download_bytes:
+                        raise ValueError(f"Plugin download exceeds size limit ({max_download_bytes} bytes)")
+                body_buf = BytesIO()
+                downloaded = 0
+                async for chunk in resp.aiter_bytes():
+                    downloaded += len(chunk)
+                    if downloaded > max_download_bytes:
+                        raise ValueError(f"Plugin download exceeds size limit ({max_download_bytes} bytes)")
+                    body_buf.write(chunk)
+                break
+        else:
+            raise ValueError("Plugin download exceeded maximum redirect count")
 
-        resp = await self._http.get(url)
-        resp.raise_for_status()
-
-        zf = zipfile.ZipFile(BytesIO(resp.content))
-        return await self._install_from_zipfile(zf)
+        body_buf.seek(0)
+        with zipfile.ZipFile(body_buf) as zf:
+            return await self._install_from_zipfile(zf)
 
     async def install(self, module_name: str, version: str | None = None) -> ModuleInfo:
         """Install from registry by name."""
@@ -142,44 +184,89 @@ class ModulePluginManager:
 
     async def _install_from_zipfile(self, zf: zipfile.ZipFile) -> ModuleInfo:
         """Extract and validate a module zip."""
-        # Find manifest
-        manifest_paths = [n for n in zf.namelist() if n.endswith("manifest.py")]
-        if not manifest_paths:
+        # Validate every archive member BEFORE touching disk (zip-slip, symlink,
+        # Windows dot/space alias, reserved name, and top_dir confinement).
+        import re as _re
+
+        from app.core.storage import is_safe_storage_key
+
+        dest_root = self.modules_dir.resolve()
+        members = zf.infolist()
+        top_manifests: list[str] = []
+        for member in members:
+            raw_name = member.filename
+            check_name = raw_name.rstrip("/") if member.is_dir() else raw_name
+            if not is_safe_storage_key(check_name):
+                raise ValueError(f"Unsafe path in module zip: {raw_name!r}")
+            mode = (member.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"Symlink entry refused in module zip: {raw_name!r}")
+            parts = check_name.split("/")
+            if len(parts) == 2 and parts[1] == "manifest.py" and not member.is_dir():
+                top_manifests.append(parts[0])
+
+        if not top_manifests:
             raise ValueError("No manifest.py found in module zip")
 
-        # Determine module directory name
-        top_dir = manifest_paths[0].split("/")[0]
-        target = self.modules_dir / top_dir
+        top_dir = top_manifests[0]
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", top_dir):
+            raise ValueError(f"Unsafe module directory name in zip: {top_dir!r}")
+        target = (dest_root / top_dir).resolve()
+        if target.parent != dest_root:
+            raise ValueError(f"Unsafe module target path: {target!r}")
 
-        # Backup if already exists
+        # Confine EVERY member strictly under target (no cross-module overwrite).
+        for member in members:
+            check_name = member.filename.rstrip("/") if member.is_dir() else member.filename
+            parts = check_name.split("/")
+            if parts[0] != top_dir:
+                raise ValueError(f"Archive entry outside module directory {top_dir!r}: {member.filename!r}")
+            resolved = (dest_root / check_name).resolve()
+            if not ((resolved == target and member.is_dir()) or target in resolved.parents):
+                raise ValueError(f"Archive entry escapes module directory: {member.filename!r}")
+
+        # Hidden backup so list_installed() never sees a duplicate .bak module.
+        backup = dest_root / f".{top_dir}.bak"
+        had_backup = False
         if target.exists():
-            backup = target.with_suffix(".bak")
             if backup.exists():
                 shutil.rmtree(backup)
             target.rename(backup)
+            had_backup = True
             logger.info("Backed up existing module to %s", backup)
 
-        # Extract
-        zf.extractall(self.modules_dir)
-        logger.info("Extracted module to %s", target)
-
-        # Read the extracted manifest to return real metadata. The manifest
-        # defines a ``manifest = ModuleManifest(...)`` module-level variable
-        # (same contract as ModuleLoader.discover). Load it from the extracted
-        # file rather than guessing, so the returned ModuleInfo carries the
-        # real version / display_name / dependencies.
         manifest_file = target / "manifest.py"
+        max_extract_bytes = 200 * 1024 * 1024
+        extracted_total = 0
         try:
+            for member in members:
+                out_path = (dest_root / member.filename.rstrip("/") if member.is_dir() else dest_root / member.filename).resolve()
+                if member.is_dir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                    continue
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, open(out_path, "wb") as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        extracted_total += len(chunk)
+                        if extracted_total > max_extract_bytes:
+                            raise ValueError(
+                                f"Plugin archive exceeds extracted size limit ({max_extract_bytes} bytes)"
+                            )
+                        dst.write(chunk)
+            logger.info("Extracted module to %s", target)
             manifest = self._load_manifest(manifest_file)
         except Exception as exc:
-            # Roll back the extraction so a broken zip never leaves a partially
-            # installed module behind, then restore the backup if there was one.
             shutil.rmtree(target, ignore_errors=True)
-            backup = target.with_suffix(".bak")
-            if backup.exists():
+            if had_backup and backup.exists():
                 backup.rename(target)
                 logger.info("Restored backup after failed install: %s", target)
             raise ValueError(f"Invalid module manifest in {top_dir}: {exc}") from exc
+        else:
+            if had_backup and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
 
         info = ModuleInfo(
             name=manifest.name,
@@ -231,8 +318,15 @@ class ModulePluginManager:
 
     async def uninstall(self, module_name: str, keep_data: bool = True) -> None:
         """Remove a module from the modules directory."""
+        import re as _re
+
         dir_name = module_name.removeprefix("oe_").removeprefix("oe-")
-        target = self.modules_dir / dir_name
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", dir_name):
+            raise ValueError(f"Invalid module name: {module_name!r}")
+        dest_root = self.modules_dir.resolve()
+        target = (dest_root / dir_name).resolve()
+        if target.parent != dest_root:
+            raise ValueError(f"Unsafe module target path: {target!r}")
 
         if not target.exists():
             raise FileNotFoundError(f"Module not found: {dir_name}")

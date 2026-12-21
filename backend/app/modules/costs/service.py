@@ -588,13 +588,15 @@ class CostItemService:
             metadata_=data.metadata,
         )
         item = await self.repo.create(item)
-        # An explicit operator create is a deliberate re-add: spend any
-        # tombstone a previous delete left on this (source, code, region).
-        from app.modules.costs.repository import lift_tombstone
+        # Only shared-corpus rows (catalog_id IS NULL) touch the global
+        # oe_costs_tombstone table; private catalog items never lift a
+        # platform-admin tombstone.
+        if item.catalog_id is None:
+            from app.modules.costs.repository import lift_tombstone
 
-        await lift_tombstone(
-            self.session, source=item.source, code=item.code, region=item.region
-        )
+            await lift_tombstone(
+                self.session, source=item.source, code=item.code, region=item.region
+            )
 
         await _safe_publish(
             "costs.item.created",
@@ -910,25 +912,33 @@ class CostItemService:
                 )
 
         if fields:
-            await self.repo.update_fields(item_id, **fields)
-            if fields.get("is_active") is True:
-                # Explicit operator reactivation - spend the tombstone so
-                # automatic writers can re-assert this row too.
-                from app.modules.costs.repository import lift_tombstone
+            was_active = bool(item.is_active)
+            if fields.get("is_active") is False and was_active:
+                from app.modules.costs.corpus_gate import declare_corpus_kill
 
-                await lift_tombstone(
-                    self.session,
-                    source=item.source,
-                    code=item.code,
-                    region=item.region,
+                await declare_corpus_kill(
+                    self.session, reason="operator_deactivate", basis=item.code
                 )
-            elif fields.get("is_active") is False and item.is_active:
-                # Operator deactivate through PATCH is the same kill as the
-                # delete endpoint - record the tombstone so feeds/rebuilds
-                # cannot restate the claim.
-                from app.modules.costs.repository import record_tombstone
+            await self.repo.update_fields(item_id, **fields)
+            if item.catalog_id is None:
+                if fields.get("is_active") is True:
+                    # Explicit operator reactivation - spend the tombstone so
+                    # automatic writers can re-assert this row too.
+                    from app.modules.costs.repository import lift_tombstone
 
-                await record_tombstone(self.session, item)
+                    await lift_tombstone(
+                        self.session,
+                        source=item.source,
+                        code=item.code,
+                        region=item.region,
+                    )
+                elif fields.get("is_active") is False and was_active:
+                    # Operator deactivate through PATCH is the same kill as the
+                    # delete endpoint - record the tombstone so feeds/rebuilds
+                    # cannot restate the claim.
+                    from app.modules.costs.repository import record_tombstone
+
+                    await record_tombstone(self.session, item)
 
         updated = await self.repo.get_by_id(item_id)
         if updated is None:
@@ -971,7 +981,8 @@ class CostItemService:
         from app.modules.costs.corpus_gate import declare_corpus_kill
         from app.modules.costs.repository import claim_desc_key, record_tombstone
 
-        await record_tombstone(self.session, item, actor_id=actor_id)
+        if item.catalog_id is None:
+            await record_tombstone(self.session, item, actor_id=actor_id)
         await declare_corpus_kill(
             self.session,
             reason="operator_delete",
@@ -980,11 +991,16 @@ class CostItemService:
         )
         await self.repo.update_fields(item_id, is_active=False)
 
-        # Also retire any identical-claim twins (same folded description, unit,
-        # rate, and currency under a sibling code) so deleting one row never
-        # surfaces a clone in its place.
+        # Also retire identical-claim twins strictly within the SAME catalog
+        # scope (shared corpus only touches shared corpus; a private catalog
+        # delete never touches shared rows or another tenant's catalog).
         dk = claim_desc_key(item.description)
         if dk:
+            catalog_scope = (
+                CostItem.catalog_id.is_(None)
+                if item.catalog_id is None
+                else CostItem.catalog_id == item.catalog_id
+            )
             siblings = (
                 await self.session.scalars(
                     select(CostItem).where(
@@ -992,12 +1008,14 @@ class CostItemService:
                         CostItem.id != item_id,
                         CostItem.unit == item.unit,
                         CostItem.rate == item.rate,
+                        catalog_scope,
                     )
                 )
             ).all()
             for sib in siblings:
                 if claim_desc_key(sib.description) == dk:
-                    await record_tombstone(self.session, sib, actor_id=actor_id)
+                    if sib.catalog_id is None:
+                        await record_tombstone(self.session, sib, actor_id=actor_id)
                     await declare_corpus_kill(
                         self.session,
                         reason="operator_delete_twin",
@@ -1085,16 +1103,18 @@ class CostItemService:
 
         if created:
             created = await self.repo.bulk_create(created)
-            # Deliberate re-add spends the tombstone on each imported key.
-            from app.modules.costs.repository import lift_tombstone
+            # Only shared-corpus rows (catalog_id IS NULL) may lift global tombstones.
+            shared_created = [item for item in created if item.catalog_id is None]
+            if shared_created:
+                from app.modules.costs.repository import lift_tombstone
 
-            for item in created:
-                await lift_tombstone(
-                    self.session,
-                    source=item.source,
-                    code=item.code,
-                    region=item.region,
-                )
+                for item in shared_created:
+                    await lift_tombstone(
+                        self.session,
+                        source=item.source,
+                        code=item.code,
+                        region=item.region,
+                    )
 
         payload: dict[str, object] = {
             "created_count": len(created),
@@ -1641,6 +1661,7 @@ class CostCatalogService:
             )
             stmt = sa_update(CostItem).where(CostItem.catalog_id == catalog_id).values(is_active=False)
         else:
+            await arm_corpus_write(self.session)
             stmt = sa_update(CostItem).where(CostItem.catalog_id == catalog_id).values(catalog_id=None)
         result = await self.session.execute(stmt)
         affected = int(result.rowcount or 0)

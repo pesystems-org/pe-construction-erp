@@ -5133,8 +5133,15 @@ class CostMatchService:
         the v2 index pool sees it after the next index bake - the response
         says so explicitly.
         """
+        from app.modules.accounts.scope import current_scope
         from app.modules.cost_match.bulgarian import is_boilerplate
         from app.modules.cost_match.vocab.units_bg import canonical_unit
+
+        _scope = current_scope()
+        if _scope is None or _scope.is_platform_admin is not True:
+            raise DecisionPayloadError(
+                "Only the platform administrator may write to the price corpus."
+            )
 
         decision = (
             await self.session.execute(
@@ -5252,6 +5259,13 @@ class CostMatchService:
         a tombstone or a dead code forbids the write; callers that must not
         fail a ruling over a claim catch it.
         """
+        from app.modules.accounts.scope import current_scope
+
+        _scope = current_scope()
+        if _scope is None or _scope.is_platform_admin is not True:
+            raise DecisionPayloadError(
+                "Only the platform administrator may write to the price corpus."
+            )
         from app.modules.cost_match.hash_lane import hash_lane_signature
         from app.modules.cost_match.matcher import _fold_unit_key
         from app.modules.cost_match.retrieval_bg import (
@@ -5479,6 +5493,14 @@ class CostMatchService:
         Failures never block the ruling itself.
         """
         try:
+            from app.modules.accounts.scope import current_scope
+
+            # Corpus write-fence (operator policy 2026-12-21): automatic
+            # learn-on-ruling may only write when executed by the platform admin.
+            _scope = current_scope()
+            if _scope is None or _scope.is_platform_admin is not True:
+                return None
+
             from app.modules.cost_match.bulgarian import is_boilerplate
             from app.modules.cost_match.vocab.units_bg import canonical_unit
 
@@ -6108,6 +6130,13 @@ class CostMatchService:
         edit that moves rate, unit or text re-opens the line for
         learning.
         """
+        from app.modules.accounts.scope import current_scope
+
+        # Corpus write-fence (operator policy 2026-12-21): bulk confirm
+        # must not write to oe_costs_item for non-platform callers.
+        _scope = current_scope()
+        if _scope is None or _scope.is_platform_admin is not True:
+            return
         from app.modules.boq.models import Position
         from app.modules.cost_match.bulgarian import is_boilerplate
         from app.modules.cost_match.vocab.units_bg import canonical_unit

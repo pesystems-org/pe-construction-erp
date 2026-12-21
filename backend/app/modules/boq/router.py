@@ -10401,7 +10401,7 @@ async def search_norm_resources(
 @router.put(
     "/norm-resources/{kod}/{group_id}",
     summary="Edit a shared resource card (name/unit/price)",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def update_norm_resource(
@@ -10463,7 +10463,7 @@ async def get_norm(
 @router.post(
     "/norms/",
     summary="Author a new norm inside an existing book (auto-шифър)",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def create_norm_endpoint(
@@ -10498,7 +10498,7 @@ async def create_norm_endpoint(
 @router.put(
     "/norms/{jifwr}",
     summary="Edit a norm's name/unit/recipe (library rows mark edited)",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def update_norm_endpoint(
@@ -10533,7 +10533,7 @@ async def update_norm_endpoint(
 @router.delete(
     "/norms/{jifwr}",
     summary="Delete an operator-authored norm (library norms refuse)",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def delete_norm_endpoint(
@@ -10748,24 +10748,9 @@ async def apply_position_norm_analysis(
                 session, prec["name"], prec["unit"]
             )
             if fresh is not None:
-                if fresh["jifwr"] != prec["resolved_jifwr"]:
-                    # Library "heal" = operator-INTENDED shared write (BUGHUNT F17, 2026-11-23):
-                    # armed for exactly this statement under the v68 norm-library gate.
-                    from app.modules.costs.corpus_gate import corpus_write_armed
-
-                    async with corpus_write_armed(session):
-                        await session.execute(
-                            _sql(
-                                "UPDATE oe_norm_precedent "
-                                "SET resolved_jifwr = :j, resolve_score = :s, "
-                                "updated_at = now() WHERE id = :p"
-                            ),
-                            {
-                                "j": fresh["jifwr"],
-                                "s": str(fresh["score"]),
-                                "p": str(data.precedent_id),
-                            },
-                        )
+                # Corpus write-fence (operator policy 2026-12-21): never mutate
+                # the shared oe_norm_precedent table from BOQ flows. Use the
+                # freshly resolved anchor in memory for this position only.
                 anchor = fresh["jifwr"]
             elif prec["resolved_jifwr"]:
                 stored_norm = await gaudi_analysis.norm_by_jifwr(
@@ -11150,46 +11135,53 @@ async def apply_position_norm_analysis(
     # per-resource, survives both mapper and norm-library reruns. When the
     # rate came from a clicked card hint the card's code rides along so the
     # learned pick keeps its provenance instead of becoming anonymous.
-    card_descs: dict[str, str] = {}
-    codes = [l["card_code"] for l in learned if l["card_code"]]
-    if codes:
-        rows = (
-            await session.execute(
-                _sql("SELECT code, description FROM oe_costs_item WHERE code = ANY(:codes)"),
-                {"codes": codes},
-            )
-        ).mappings().all()
-        card_descs = {r["code"]: r["description"] for r in rows}
+    # Corpus write-fence (operator policy 2026-12-21): only the platform
+    # administrator may mutate the shared oe_norm_res_map table.
+    from app.modules.accounts.scope import current_scope
 
-    for l in learned:
-        await session.execute(
-            _sql(
-                """
-                INSERT INTO oe_norm_res_map
-                    (id, kod, group_id, status, method, costs_code, matched, candidates)
-                VALUES (:id, :kod, :gid, 'resolved', 'operator', :cc,
-                        CAST(:matched AS jsonb), '[]'::jsonb)
-                ON CONFLICT (kod, group_id)
-                DO UPDATE SET status = 'resolved', method = 'operator',
-                              costs_code = COALESCE(:cc, oe_norm_res_map.costs_code),
-                              matched = CAST(:matched AS jsonb),
-                              updated_at = now()
-                """
-            ),
-            {
-                "id": str(uuid.uuid4()),
-                "kod": l["kod"],
-                "gid": l["group_id"],
-                "cc": l["card_code"],
-                "matched": json.dumps(
-                    {"code": l["card_code"],
-                     "description": card_descs.get(l["card_code"] or "", l["name"]),
-                     "unit": l["unit"],
-                     "rate": str(l["rate"]), "currency": l["currency"],
-                     "seed_file": "operator", "region": None}
+    _res_map_scope = current_scope()
+    _can_write_res_map = _res_map_scope is not None and _res_map_scope.is_platform_admin is True
+    card_descs: dict[str, str] = {}
+    if _can_write_res_map and learned:
+        codes = [l["card_code"] for l in learned if l["card_code"]]
+        if codes:
+            rows = (
+                await session.execute(
+                    _sql("SELECT code, description FROM oe_costs_item WHERE code = ANY(:codes)"),
+                    {"codes": codes},
+                )
+            ).mappings().all()
+            card_descs = {r["code"]: r["description"] for r in rows}
+
+        for l in learned:
+            await session.execute(
+                _sql(
+                    """
+                    INSERT INTO oe_norm_res_map
+                        (id, kod, group_id, status, method, costs_code, matched, candidates)
+                    VALUES (:id, :kod, :gid, 'resolved', 'operator', :cc,
+                            CAST(:matched AS jsonb), '[]'::jsonb)
+                    ON CONFLICT (kod, group_id)
+                    DO UPDATE SET status = 'resolved', method = 'operator',
+                                  costs_code = COALESCE(:cc, oe_norm_res_map.costs_code),
+                                  matched = CAST(:matched AS jsonb),
+                                  updated_at = now()
+                    """
                 ),
-            },
-        )
+                {
+                    "id": str(uuid.uuid4()),
+                    "kod": l["kod"],
+                    "gid": l["group_id"],
+                    "cc": l["card_code"],
+                    "matched": json.dumps(
+                        {"code": l["card_code"],
+                         "description": card_descs.get(l["card_code"] or "", l["name"]),
+                         "unit": l["unit"],
+                         "rate": str(l["rate"]), "currency": l["currency"],
+                         "seed_file": "operator", "region": None}
+                    ),
+                },
+            )
 
     metadata = dict(existing.metadata_ or {})
     metadata["resources"] = resources
@@ -13424,7 +13416,7 @@ async def browse_norm_catalog_api(
 @router.post(
     "/norm-catalog/tasks/",
     summary="Create or upsert a norm in oe_norm_task and its recipe in oe_norm_resrec",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def create_or_update_norm_catalog_task(
@@ -13514,7 +13506,7 @@ async def create_or_update_norm_catalog_task(
 @router.delete(
     "/norm-catalog/tasks/{jifwr}/",
     summary="Delete a norm from oe_norm_task and oe_norm_resrec",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def delete_norm_catalog_task(
@@ -13541,7 +13533,7 @@ async def delete_norm_catalog_task(
 @router.post(
     "/norm-catalog/books/{book_id}/adjust/",
     summary="Apply global percentage adjustment to Labor (group_id=0) and/or Mechanization (group_id=2) across an entire norm book",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def adjust_norm_book_labor_and_machinery(
@@ -13844,7 +13836,7 @@ async def edit_position_norm_draft(
 @router.post(
     "/positions/{position_id}/norm-draft/confirm",
     summary="Mint the reviewed draft as origin='synthesized' and apply it",
-    dependencies=[Depends(RequirePermission("norms.admin"))],
+    dependencies=[Depends(RequirePermission("norms.admin")), Depends(RequirePlatformAdmin())],
     response_model=None,
 )
 async def confirm_position_norm_draft(

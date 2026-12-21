@@ -109,7 +109,13 @@ def test_shared_corpus_row_write_is_admin_only():
     with pytest.raises(HTTPException) as exc:
         asyncio.run(_require_corpus_write_right(None, editor, cats))
     assert exc.value.status_code == 403
-    asyncio.run(_require_corpus_write_right(None, {"role": "admin", "sub": str(uuid.uuid4())}, cats))
+    # Tenant admin (without is_platform_admin=True) is refused on shared corpus rows.
+    with pytest.raises(HTTPException) as exc_tenant:
+        asyncio.run(_require_corpus_write_right(None, {"role": "admin", "sub": str(uuid.uuid4())}, cats))
+    assert exc_tenant.value.status_code == 403
+    asyncio.run(
+        _require_corpus_write_right(None, {"role": "admin", "is_platform_admin": True, "sub": str(uuid.uuid4())}, cats)
+    )
     assert cats.calls == []
 
 

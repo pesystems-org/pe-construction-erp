@@ -877,6 +877,7 @@ async def apply_to_boq(
 @router.post(
     "/sessions/{session_id}/no-match",
     response_model=schemas.GroupDetail,
+    dependencies=[Depends(RequirePermission("boq.update"))],
 )
 async def no_match(
     session_id: uuid.UUID,

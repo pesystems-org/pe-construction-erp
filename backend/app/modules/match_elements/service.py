@@ -55,7 +55,6 @@ from app.core.match_service.envelope import (
     confidence_band_for,
 )
 from app.core.validation.messages import translate
-from app.modules.costs.corpus_gate import corpus_write_armed
 from app.modules.match_elements import ifc_labels, schemas, signature
 from app.modules.match_elements.matchers.llm import LLMMatcher
 from app.modules.match_elements.matchers.resources import ResourcesMatcher
@@ -3635,6 +3634,7 @@ class MatchElementsService:
             "unit": unit,
             "rate": str(rate),
         }
+        row.chosen_candidate_id = None
         row.chosen_unit = unit
         row.chosen_method = "custom"
         # A custom line is, by definition, the estimator's own decision -
@@ -3646,27 +3646,13 @@ class MatchElementsService:
         saved_to_catalogue = False
         catalogue_code: str | None = None
         if spec.save_to_my_catalogue:
-            try:
-                cost_item = await self._save_custom_cost_item(
-                    db,
-                    session_id,
-                    description=description,
-                    unit=unit,
-                    rate=rate,
-                )
-            except Exception as exc:  # noqa: BLE001 - catalogue write is optional
-                logger.warning(
-                    "match_elements.custom: catalogue save failed for group %s: %s",
-                    row.group_key,
-                    exc,
-                )
-                cost_item = None
-            if cost_item is not None:
-                saved_to_catalogue = True
-                catalogue_code = cost_item.code
-                # Link the group to the catalogue row so apply uses the
-                # CostItem path (and the group reads as a normal match).
-                row.chosen_candidate_id = cost_item.id
+            # Corpus write-fence (operator policy 2026-12-21): match_elements
+            # must never mint, overwrite, or untombstone rows in oe_costs_item.
+            # Keep the custom rate on the match group metadata for apply_to_boq.
+            logger.info(
+                "match_elements.custom: ignored save_to_my_catalogue for group %s (corpus write-fence)",
+                row.group_key,
+            )
 
         row.metadata_ = {
             **(row.metadata_ or {}),
@@ -3680,104 +3666,6 @@ class MatchElementsService:
         if saved_to_catalogue:
             note += f" (saved to catalogue as {catalogue_code})"
         row.notes = note
-
-    async def _save_custom_cost_item(
-        self,
-        db: AsyncSession,
-        session_id: uuid.UUID,
-        *,
-        description: str,
-        unit: str,
-        rate: Decimal,
-    ):
-        """Persist a custom estimator rate as a reusable CostItem.
-
-        The item is region-scoped (the ``oe_costs_item`` unique key is
-        ``(code, region)``) and tagged ``source="custom"`` so it shows up in
-        the catalogue browser under the user's own rates rather than mixed
-        into CWICR. The code is a stable, collision-resistant slug derived
-        from the description so re-saving the same line updates the rate
-        instead of creating duplicates.
-        """
-        import hashlib
-
-        from app.modules.costs.models import CostItem  # noqa: PLC0415
-        from app.modules.projects.models import Project  # noqa: PLC0415
-
-        sess = await db.get(MatchSession, session_id)
-        project = await db.get(Project, sess.project_id) if sess else None
-        region = (getattr(project, "region", "") or "").strip() or None
-
-        # Currency: project currency, else region default, else empty (the
-        # apply step folds blanks onto the project base currency).
-        currency = ""
-        if project and getattr(project, "currency", None):
-            currency = str(project.currency).upper()
-        if not currency and region:
-            try:
-                from app.modules.costs.router import _REGION_CURRENCY  # noqa: PLC0415
-
-                currency = _REGION_CURRENCY.get(region.upper(), "")
-            except Exception:  # noqa: BLE001 - best-effort
-                currency = ""
-
-        slug = hashlib.sha1(description.lower().strip().encode("utf-8")).hexdigest()[:10]
-        code = f"CUSTOM-{slug}"
-
-        # Upsert by (code, region): re-saving the same description in the
-        # same region refreshes the rate rather than violating the unique key.
-        existing = (
-            await db.execute(select(CostItem).where(CostItem.code == code, CostItem.region == region))
-        ).scalar_one_or_none()
-        if existing is not None:
-            # A deliberate operator save re-asserts the claim - spend any
-            # tombstone a catalogue delete left on this key.
-            from app.modules.costs.repository import lift_tombstone
-
-            await lift_tombstone(
-                db, source="custom", code=code, region=region
-            )
-            async with corpus_write_armed(db):
-                existing.description = description
-                existing.unit = unit
-                existing.rate = str(rate)
-                if currency:
-                    existing.currency = currency
-                existing.is_active = True
-                existing.metadata_ = {
-                    **(existing.metadata_ or {}),
-                    "custom_source": "match_elements",
-                    "last_session_id": str(session_id),
-                }
-                await db.flush()
-            return existing
-
-        item = CostItem(
-            code=code,
-            description=description,
-            unit=unit,
-            rate=str(rate),
-            currency=currency,
-            source="custom",
-            classification={},
-            components=[],
-            tags=["custom", "match-elements"],
-            region=region,
-            is_active=True,
-            metadata_={
-                "custom_source": "match_elements",
-                "last_session_id": str(session_id),
-            },
-        )
-        # Deliberate operator save on a fresh mint spends the tombstone too
-        # (a corpus wipe can have removed the row while leaving the kill).
-        from app.modules.costs.repository import lift_tombstone
-
-        await lift_tombstone(db, source="custom", code=code, region=region)
-        async with corpus_write_armed(db):
-            db.add(item)
-            await db.flush()
-        return item
 
     async def _raise_rfq_for_group(
         self,

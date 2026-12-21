@@ -31,6 +31,7 @@ __all__ = [
     "UnsafeUrlError",
     "resolve_and_validate_ai_provider_url",
     "resolve_and_validate_external_url",
+    "resolve_and_validate_external_url_with_ip",
     "validate_ai_provider_url",
     "validate_external_url",
 ]
@@ -63,10 +64,23 @@ class UnsafeUrlError(ValueError):
     """Raised when a URL points at a blocklisted host or scheme."""
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
+_SIX_TO_FOUR = ipaddress.ip_network("2002::/16")
+
+
 def _is_blocked_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if *addr* is in a blocklisted range."""
+    """Return True if *addr* is in a blocklisted / non-global range (incl. CGNAT, NAT64, 6to4)."""
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if isinstance(addr, ipaddress.IPv6Address) and (
+        addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL_USE or addr in _SIX_TO_FOUR
+    ):
+        return True
     return (
-        addr.is_loopback
+        not addr.is_global
+        or addr.is_loopback
         or addr.is_private
         or addr.is_link_local
         or addr.is_multicast
@@ -155,6 +169,74 @@ async def resolve_and_validate_external_url(url: str) -> str:
             raise UnsafeUrlError(f"Hostname {host!r} resolves to non-routable address {addr}")
 
     return url
+
+
+async def resolve_and_validate_external_url_with_ip(url: str) -> tuple[str, str, str | None]:
+    """Validate *url* (rejecting backslashes/userinfo) and return ``(pinned_url, host_header, sni_host)``."""
+    if "\\" in url or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise UnsafeUrlError("URL contains forbidden characters")
+    validate_external_url(url)
+    parsed = urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeUrlError("URL userinfo is not allowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeUrlError(f"Invalid URL port: {exc}") from exc
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise UnsafeUrlError("URL is missing a hostname")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if _is_blocked_address(ip_obj):
+            raise UnsafeUrlError(f"URL targets non-routable address {ip_obj}")
+        chosen_ip = str(ip_obj)
+        header_host = f"[{chosen_ip}]" if ":" in chosen_ip else chosen_ip
+        sni_host: str | None = None
+    except ValueError as exc:
+        if isinstance(exc, UnsafeUrlError):
+            raise
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except UnicodeError as idna_exc:
+            raise UnsafeUrlError(f"Invalid IDN hostname: {host!r}") from idna_exc
+        if ascii_host in _BLOCKED_HOSTNAMES:
+            raise UnsafeUrlError(f"Hostname {host!r} is blocked")
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(
+                ascii_host,
+                None,
+                proto=socket.IPPROTO_TCP,
+                type=socket.SOCK_STREAM,
+            )
+        except socket.gaierror as gai_exc:
+            raise UnsafeUrlError(f"Hostname does not resolve: {host}") from gai_exc
+        if not infos:
+            raise UnsafeUrlError(f"Hostname did not resolve: {host}")
+        chosen_ip = ""
+        for info in infos:
+            raw_addr = info[4][0]
+            try:
+                addr = ipaddress.ip_address(raw_addr)
+            except ValueError:
+                continue
+            if _is_blocked_address(addr):
+                raise UnsafeUrlError(f"Hostname {host!r} resolves to non-routable address {addr}")
+            if not chosen_ip:
+                chosen_ip = str(addr)
+        if not chosen_ip:
+            raise UnsafeUrlError(f"Hostname did not resolve to a usable IP: {host}")
+        header_host = ascii_host
+        sni_host = ascii_host
+
+    # Rewrite netloc to the validated IP so httpx cannot re-resolve (kills TTL-0 DNS rebinding).
+    ip_host = f"[{chosen_ip}]" if ":" in chosen_ip else chosen_ip
+    netloc = f"{ip_host}:{port}" if port is not None else ip_host
+    pinned_url = parsed._replace(netloc=netloc).geturl()
+    host_header = f"{header_host}:{port}" if port is not None else header_host
+    return pinned_url, host_header, sni_host
 
 
 # ── Self-hosted AI provider endpoints (Ollama / vLLM) ────────────────────────

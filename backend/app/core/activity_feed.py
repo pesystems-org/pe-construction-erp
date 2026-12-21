@@ -10,8 +10,10 @@ enriched with entity details for human-friendly display.
 """
 
 import logging
+import uuid
 from typing import Any
 
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,11 +47,82 @@ _ENTITY_META: dict[str, dict[str, str]] = {
 }
 
 
+def _resolve_activity_scope(payload: dict[str, Any] | None) -> tuple[bool, bool, uuid.UUID | None]:
+    """Return ``(is_admin, is_platform_admin, caller_tid_uuid)`` fail-closed."""
+    from app.modules.accounts.scope import current_account_id, current_scope
+
+    is_admin = isinstance(payload, dict) and payload.get("role") == "admin"
+    has_pa_claim = isinstance(payload, dict) and "is_platform_admin" in payload
+    has_tid_claim = isinstance(payload, dict) and "tenant_id" in payload
+    if has_pa_claim:
+        is_platform_admin = payload["is_platform_admin"] is True
+    else:
+        scope = current_scope()
+        is_platform_admin = scope is not None and scope.is_platform_admin is True
+    if is_platform_admin:
+        return is_admin, True, None
+    caller_tid = payload["tenant_id"] if has_tid_claim else current_account_id()
+    if caller_tid is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant scope required to access activity feed",
+        )
+    try:
+        tid_uuid = caller_tid if isinstance(caller_tid, uuid.UUID) else uuid.UUID(str(caller_tid))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid tenant scope",
+        ) from exc
+    return is_admin, False, tid_uuid
+
+
+async def _verify_project_for_activity(
+    session: AsyncSession,
+    project_id: str,
+    *,
+    user_id: str | uuid.UUID | None,
+    is_admin: bool,
+    is_platform_admin: bool,
+    caller_tid_uuid: uuid.UUID | None,
+) -> str:
+    """Verify project exists, belongs to caller's tenant, and caller may view it."""
+    from app.modules.projects.models import Project
+    from app.modules.teams.access import is_project_member
+
+    try:
+        project_uuid = uuid.UUID(str(project_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found") from exc
+
+    project = (await session.execute(select(Project).where(Project.id == project_uuid))).scalar_one_or_none()
+    if project is None or project.status == "archived":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if not is_platform_admin:
+        proj_tid = getattr(project, "tenant_id", None)
+        if caller_tid_uuid is None or proj_tid is None or str(proj_tid).lower() != str(caller_tid_uuid).lower():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if is_platform_admin or (is_admin and caller_tid_uuid is not None):
+        return str(project_uuid)
+    if user_id is not None and str(project.owner_id) == str(user_id):
+        return str(project_uuid)
+    try:
+        uid = uuid.UUID(str(user_id)) if user_id is not None else None
+    except (ValueError, TypeError):
+        uid = None
+    if uid is not None and await is_project_member(session, project_uuid, uid):
+        return str(project_uuid)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+
 async def get_activity_feed(
     session: AsyncSession,
     project_id: str | None = None,
     limit: int = 20,
     offset: int = 0,
+    *,
+    user_id: str | uuid.UUID | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate recent activity from the audit log.
 
@@ -57,9 +130,24 @@ async def get_activity_feed(
         type, entity_type, entity_id, title, action, user_id,
         user_name, timestamp, url, icon, details
     """
+    is_admin, is_platform_admin, caller_tid_uuid = _resolve_activity_scope(payload)
     stmt = select(AuditEntry).order_by(AuditEntry.created_at.desc())
 
-    if project_id:
+    if not is_platform_admin:
+        tenant_col = getattr(AuditEntry, "tenant_id", None)
+        if tenant_col is None:
+            return []
+        stmt = stmt.where(tenant_col == caller_tid_uuid)
+
+    if project_id is not None:
+        project_id = await _verify_project_for_activity(
+            session,
+            project_id,
+            user_id=user_id,
+            is_admin=is_admin,
+            is_platform_admin=is_platform_admin,
+            caller_tid_uuid=caller_tid_uuid,
+        )
         # Filter audit entries where details contains the project_id.
         # Since details is JSON, we check for entries that have a matching
         # project_id in the details column OR the entity_type is "project"
@@ -79,6 +167,15 @@ async def get_activity_feed(
                 cast(AuditEntry.details, Text).contains(project_id),
             )
         )
+    elif not is_platform_admin and not is_admin:
+        # Unscoped feed for non-admin callers shows only their own actions.
+        try:
+            caller_uid = uuid.UUID(str(user_id)) if user_id is not None else None
+        except (ValueError, TypeError):
+            caller_uid = None
+        if caller_uid is None:
+            return []
+        stmt = stmt.where(AuditEntry.user_id == caller_uid)
 
     stmt = stmt.offset(offset).limit(limit)
     result = await session.execute(stmt)
@@ -86,7 +183,11 @@ async def get_activity_feed(
 
     # Collect unique user_ids for name resolution
     user_ids = {str(e.user_id) for e in entries if e.user_id}
-    user_names = await _resolve_user_names(session, user_ids)
+    user_names = await _resolve_user_names(
+        session,
+        user_ids,
+        caller_tid_uuid=None if is_platform_admin else caller_tid_uuid,
+    )
 
     feed: list[dict[str, Any]] = []
     for entry in entries:
@@ -147,20 +248,21 @@ def _build_title(entry: AuditEntry) -> str:
 async def _resolve_user_names(
     session: AsyncSession,
     user_ids: set[str],
+    *,
+    caller_tid_uuid: uuid.UUID | None = None,
 ) -> dict[str, str]:
-    """Resolve user UUIDs to full names. Returns {user_id_str: full_name}."""
+    """Resolve user UUIDs to full names, scoped to ``caller_tid_uuid`` when set."""
     if not user_ids:
         return {}
 
     try:
-        import uuid as _uuid
-
+        from app.modules.accounts.models import AccountMembership
         from app.modules.users.models import User
 
         parsed_ids = []
         for uid in user_ids:
             try:
-                parsed_ids.append(_uuid.UUID(uid))
+                parsed_ids.append(uuid.UUID(uid))
             except (ValueError, AttributeError):
                 continue
 
@@ -168,8 +270,25 @@ async def _resolve_user_names(
             return {}
 
         stmt = select(User.id, User.full_name).where(User.id.in_(parsed_ids))
-        rows = (await session.execute(stmt)).all()
-        return {str(row[0]): row[1] for row in rows}
+        deleted_col = getattr(User, "deleted_at", None)
+        if deleted_col is not None:
+            stmt = stmt.where(deleted_col.is_(None))
+        if caller_tid_uuid is not None:
+            stmt = stmt.join(AccountMembership, AccountMembership.user_id == User.id).where(
+                AccountMembership.account_id == caller_tid_uuid
+            )
+        savepoint = None
+        if hasattr(session, "begin_nested"):
+            try:
+                savepoint = session.begin_nested()
+            except (AttributeError, TypeError):
+                savepoint = None
+        if savepoint is not None:
+            async with savepoint:
+                rows = (await session.execute(stmt)).all()
+        else:
+            rows = (await session.execute(stmt)).all()
+        return {str(row[0]): row[1] for row in rows if row[1]}
     except Exception:
         logger.debug("Failed to resolve user names", exc_info=True)
         return {}

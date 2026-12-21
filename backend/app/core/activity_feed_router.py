@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from app.core.activity_feed import get_activity_feed
-from app.dependencies import CurrentUserId, SessionDep
+from app.dependencies import CurrentUserId, CurrentUserPayload, SessionDep
 
 router = APIRouter(prefix="/api/v1/activity", tags=["Activity"])
 logger = logging.getLogger(__name__)
@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__)
 @router.get("", response_model=list[dict[str, Any]])
 async def activity_feed(
     session: SessionDep,
-    _user_id: CurrentUserId,
+    user_id: CurrentUserId,
+    payload: CurrentUserPayload,
     project_id: str | None = Query(default=None, description="Filter to a specific project"),
     limit: int = Query(default=50, ge=1, le=1000, description="Maximum entries to return"),
     offset: int = Query(default=0, ge=0, description="Pagination offset"),
@@ -37,4 +38,6 @@ async def activity_feed(
         project_id=project_id,
         limit=limit,
         offset=offset,
+        user_id=user_id,
+        payload=payload,
     )

@@ -365,16 +365,49 @@ async def _run_search(
     raise WebVerifyError(f"all search backends failed: {last_exc}")
 
 
+_MAX_FETCH_REDIRECTS = 5
+
+
 async def _run_fetch(url: str, client: httpx.AsyncClient) -> str:
-    """One page's visible text, hard-capped - the model gets body, not DOM."""
-    if not url.startswith(("http://", "https://")):
-        raise WebVerifyError("fetch_page refused a non-http(s) url")
-    try:
-        response = await client.get(
-            url, headers=_UA, timeout=20.0, follow_redirects=True
-        )
-    except httpx.HTTPError as exc:
-        raise WebVerifyError(f"page fetch failed: {exc}") from exc
+    """One page's visible text, hard-capped - the model gets body, not DOM.
+
+    SSRF-guarded and DNS-pinned on the initial URL and on every redirect hop (max 5).
+    """
+    from urllib.parse import urljoin
+
+    from app.core.url_safety import UnsafeUrlError, resolve_and_validate_external_url_with_ip
+
+    current_url = url
+    response: httpx.Response | None = None
+    for _ in range(_MAX_FETCH_REDIRECTS + 1):
+        try:
+            pinned_url, host_header, sni_host = await resolve_and_validate_external_url_with_ip(current_url)
+        except (UnsafeUrlError, ValueError) as exc:
+            raise WebVerifyError(f"fetch_page refused unsafe url: {exc}") from exc
+        # Close each pinned socket so httpcore cannot reuse a TLS stream across
+        # two hostnames sharing a CDN IP (httpcore ignores sni_hostname in pool keys).
+        req_headers = {**_UA, "Host": host_header, "Connection": "close"}
+        extensions = {"sni_hostname": sni_host} if sni_host else None
+        try:
+            response = await client.get(
+                pinned_url,
+                headers=req_headers,
+                extensions=extensions,
+                timeout=20.0,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError as exc:
+            raise WebVerifyError(f"page fetch failed: {exc}") from exc
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("location")
+            if not location:
+                raise WebVerifyError("page fetch redirect missing Location header")
+            current_url = urljoin(current_url, location)
+            continue
+        break
+    else:
+        raise WebVerifyError("page fetch exceeded maximum redirect count")
+    assert response is not None
     ctype = (response.headers.get("content-type") or "").lower()
     if "text" not in ctype and "json" not in ctype and "html" not in ctype:
         return f"[non-text content-type: {ctype or 'unknown'}]"

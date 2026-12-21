@@ -160,6 +160,9 @@ def region_scope_clause(region: str) -> ColumnElement[bool]:
     )
 
 
+_ECHO_CATALOG_UNSET = object()
+
+
 async def find_learned_echo(
     session: AsyncSession,
     *,
@@ -168,6 +171,7 @@ async def find_learned_echo(
     unit: str | None,
     rate: Decimal | None,
     currency: str | None,
+    catalog_id: Any = _ECHO_CATALOG_UNSET,
 ) -> CostItem | None:
     """An active learned row already carrying this exact evidence.
 
@@ -199,6 +203,12 @@ async def find_learned_echo(
         CostItem.unit == (unit or ""),
         CostItem.currency == (currency or ""),
     ]
+    if catalog_id is not _ECHO_CATALOG_UNSET:
+        where.append(
+            CostItem.catalog_id.is_(None)
+            if catalog_id is None
+            else CostItem.catalog_id == catalog_id
+        )
     if session.get_bind().dialect.name == "postgresql":
         # ``lower()`` alone is locale-bound (C locale never folds Cyrillic)
         # and ``_folded`` alone misses ASCII capitals - the pair reproduces

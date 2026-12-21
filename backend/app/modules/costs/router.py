@@ -616,6 +616,7 @@ async def create_cost_item(
             unit=data.unit,
             rate=data.rate,
             currency=data.currency,
+            catalog_id=data.catalog_id,
         )
         if twin is not None:
             return CostItemResponse.model_validate(twin)
@@ -795,7 +796,7 @@ async def search_cost_items(
     """
     if catalog_id is not None:
         owner_id = _parse_user_uuid((user or {}).get("sub"))
-        is_admin = (user or {}).get("role") == "admin"
+        is_admin = _is_platform_admin_caller(user)
         await catalog_service.get_owned_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
 
     # Merge canonical ``q`` with the silent aliases ``search`` / ``query``.
@@ -1415,7 +1416,7 @@ async def resource_price_stats(
 @router.post(
     "/resource-prices/{region}/seed/",
     response_model=ResourceSeedResponse,
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def seed_resource_prices(
     region: str,
@@ -1442,7 +1443,7 @@ async def seed_resource_prices(
 @router.put(
     "/resource-prices/{region}/{resource_key:path}",
     response_model=ResourcePriceRow,
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def set_resource_price(
     region: str,
@@ -1476,7 +1477,7 @@ async def set_resource_price(
 
 @router.post(
     "/resource-prices/{region}/bulk/",
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def set_resource_prices_bulk(
     region: str,
@@ -1496,7 +1497,7 @@ async def set_resource_prices_bulk(
 @router.post(
     "/resource-prices/{region}/reprice/",
     response_model=RepriceResponse,
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def reprice_region_endpoint(
     region: str,
@@ -1533,7 +1534,7 @@ async def reprice_region_endpoint(
     # shared catalogue is an administrative act, so it is gated like the
     # reprice endpoints above rather than like a read. Contrast
     # ``/load-cwicr/{db_id}``, which stays viewer-level on purpose.
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def load_base_market(
     base_region: str,
@@ -2150,7 +2151,7 @@ async def qdrant_smoke_search(
 
 @router.post(
     "/vector/index/",
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
     # Either ``JSONResponse`` (when the vector backend is unavailable → 503)
     # or a plain ``dict`` (happy path). FastAPI can't auto-derive a single
     # response model from that union, and we want the bare-dict happy-path
@@ -2379,7 +2380,7 @@ _LOCAL_VECTOR_MAX_ROWS = 100_000
 
 @router.post(
     "/vector/load-github/{db_id}",
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def load_vector_from_github(
     db_id: str,
@@ -2665,7 +2666,7 @@ _GITHUB_SNAPSHOT_FILES.setdefault("ZH_CHINA", _GITHUB_SNAPSHOT_FILES["ZH_SHANGHA
 
 @router.post(
     "/vector/restore-snapshot/{db_id}",
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def restore_qdrant_snapshot(
     db_id: str,
@@ -3070,7 +3071,7 @@ async def list_v3_catalogues() -> dict:
 
 @router.post(
     "/catalogues-v3/{region}/install",
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def install_v3_catalogue(
     region: str,
@@ -3632,7 +3633,7 @@ async def list_cost_catalogs(
     cross-tenant disclosure of other users' catalog names / item counts.
     """
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     catalogs = await service.list_catalogs(owner_id=owner_id, is_admin=is_admin)
     return [_catalog_response(catalog, count) for catalog, count in catalogs]
 
@@ -3659,7 +3660,7 @@ async def update_cost_catalog(
     corrupted by a re-label.
     """
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     await service.get_owned_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
     catalog = await service.update_catalog(catalog_id, data)
     return _catalog_response(catalog, await service.count_items(catalog_id))
@@ -3689,8 +3690,13 @@ async def delete_cost_catalog(
     Admins bypass the ownership check.
     """
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     await service.get_owned_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
+    if mode == "keep_items" and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the platform administrator may detach catalog items into the shared corpus; use mode=delete_items.",
+        )
     affected = await service.delete_catalog(catalog_id, mode=mode)
     _invalidate_cost_cache()
     return {"deleted": str(catalog_id), "mode": mode, "items_affected": affected}
@@ -3716,7 +3722,7 @@ async def catalog_families(
     Unpriced rows count as vocabulary, never as prices.
     """
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     catalog = await service.get_accessible_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
     res = await session.execute(
         text("""
@@ -3792,7 +3798,7 @@ async def export_cost_catalog_excel(
     from openpyxl import Workbook
 
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     catalog = await service.get_owned_catalog(catalog_id, owner_id=owner_id, is_admin=is_admin)
 
     wb = Workbook(write_only=True)
@@ -3851,6 +3857,16 @@ async def export_cost_catalog_excel(
 # ── Get by ID ─────────────────────────────────────────────────────────────
 
 
+def _is_platform_admin_caller(user: dict[str, Any] | None) -> bool:
+    """Strict platform-admin check (falls back to RequestScope only when claim key is absent)."""
+    if user is not None and "is_platform_admin" in user:
+        return user.get("is_platform_admin") is True
+    from app.modules.accounts.scope import current_scope
+
+    scope = current_scope()
+    return scope is not None and scope.is_platform_admin is True
+
+
 async def _enforce_item_catalog_ownership(
     item: CostItem,
     user: dict[str, Any] | None,
@@ -3871,13 +3887,13 @@ async def _enforce_item_catalog_ownership(
 
     Ownership is masked as a 404 (not 403), matching ``get_owned_catalog``,
     so the response is indistinguishable from a missing catalog and cannot
-    be used as a UUID-existence oracle. Admins bypass the check.
+    be used as a UUID-existence oracle. Platform admins bypass the check.
     """
     if item.catalog_id is None:
         return
     owner_id = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
-    # Raises 404 when the caller is neither the catalog owner nor an admin.
+    is_admin = _is_platform_admin_caller(user)
+    # Raises 404 when the caller is neither the catalog owner nor a platform admin.
     await catalog_service.get_owned_catalog(item.catalog_id, owner_id=owner_id, is_admin=is_admin)
 
 
@@ -3886,19 +3902,19 @@ async def _require_corpus_write_right(
     user: dict[str, Any] | None,
     catalog_service: CostCatalogService,
 ) -> None:
-    """WRITE gate for one cost row (BUGHUNT F13, operator decision 2026-11-23).
+    """WRITE gate for one cost row (BUGHUNT F13 + operator corpus write-fence 2026-12-21).
 
-    The shared corpus (``catalog_id IS NULL``) changes only through an admin action or a
-    sanctioned lane - this replaces the old "shared rows are editable by anyone with the
-    permission" contract. Rows in a user-owned catalog stay writable by their owner (or an
-    admin); a non-owner gets the same masked 404 as ``get_owned_catalog``.
+    The shared corpus (``catalog_id IS NULL``) changes only through the platform
+    administrator (strict ``is_platform_admin is True``) or seeds/db bake. Rows
+    in a user-owned catalog stay writable by their owner (or the platform admin);
+    a non-owner gets the same masked 404 as ``get_owned_catalog``.
     """
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
     if catalog_id is None:
         if not is_admin:
             raise HTTPException(
                 status_code=403,
-                detail="Shared corpus rows are admin-only; save into your own catalog instead.",
+                detail="Shared corpus rows are platform-admin-only; save into your own catalog instead.",
             )
         return
     owner_id = _parse_user_uuid((user or {}).get("sub"))
@@ -4654,7 +4670,7 @@ async def preview_cost_file(
         # unscoped get_catalog used here leaked any catalog's name + currency to
         # any holder of costs.create who guessed its UUID.
         owner_uuid = _parse_user_uuid((user or {}).get("sub"))
-        is_admin = (user or {}).get("role") == "admin"
+        is_admin = _is_platform_admin_caller(user)
         catalog = await catalog_service.get_owned_catalog(catalog_uuid, owner_id=owner_uuid, is_admin=is_admin)
         catalog_info = {"id": str(catalog.id), "name": catalog.name, "currency": catalog.currency}
 
@@ -4884,9 +4900,13 @@ async def import_cost_file(
         )
 
     owner_uuid = _parse_user_uuid((user or {}).get("sub"))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
 
     catalog: Any = None
+    if not catalog_id and not (catalog_name and catalog_name.strip()):
+        # Importing without a target catalog lands directly in the shared corpus
+        # (catalog_id IS NULL) - strictly platform-admin-only.
+        await _require_corpus_write_right(None, user, catalog_service)
     if catalog_id:
         try:
             catalog_uuid = uuid.UUID(catalog_id)
@@ -5423,7 +5443,7 @@ async def _find_cwicr_file(db_id: str) -> Path | None:
 
 @router.post(
     "/import/kcc/",
-    dependencies=[Depends(RequirePermission("costs.create"))],
+    dependencies=[Depends(RequirePermission("costs.create")), Depends(RequirePlatformAdmin())],
 )
 async def import_kcc_file(
     user: CurrentUserPayload,
@@ -5853,7 +5873,7 @@ async def get_base_catalog(session: SessionDep) -> dict:
     # matching fallback can then surface - corpus rows change only through an
     # admin action or a sanctioned lane. The onboarding /provision job and the
     # sibling /base-market switch are admin-only for the same reason.
-    dependencies=[Depends(RequirePermission("costs.shared_admin"))],
+    dependencies=[Depends(RequirePermission("costs.shared_admin")), Depends(RequirePlatformAdmin())],
 )
 async def load_cwicr_database(
     db_id: str,
@@ -7909,7 +7929,7 @@ async def cost_benchmark_portfolio(
         # Authenticated route, but defend against a token without a subject.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
     owner_id = uuid.UUID(str(sub))
-    is_admin = (user or {}).get("role") == "admin"
+    is_admin = _is_platform_admin_caller(user)
 
     result = await CostBenchmarkService(session).portfolio_distribution(
         owner_id=owner_id,
